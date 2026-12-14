@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.42
+// @version      1.43
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -275,12 +275,34 @@
     };
 
     /**
+     * Değerin kısa bir süre sonra hâlâ yerinde olup olmadığını izler.
+     * Eski uygulama sayfa hazır olmadan yazılan değeri sonradan sıfırlayabilir.
+     */
+    const waitForValueToPersist = (doc, fieldId, durationMs) => new Promise(resolve => {
+        const startedAt = Date.now();
+        const check = () => {
+            const element = doc.getElementById(fieldId);
+            const hasValue = element && String(element.value).trim() !== '';
+            if (!hasValue) {
+                resolve(false);
+                return;
+            }
+            if (Date.now() - startedAt >= durationMs) {
+                resolve(true);
+                return;
+            }
+            setTimeout(check, 200);
+        };
+        check();
+    });
+
+    /**
      * Alanı doldurur ve uygulamanın değeri kabul edip etmediğini doğrular.
      * Eski uygulamalar bazen değeri olaylar eksik geldiği için sıfırlar; bu
      * durumda sırasıyla toplu yazma, karakter karakter yazma, sadece
-     * change+blur denenir.
+     * change+blur denenir. persistMs verilirse değer o süre boyunca izlenir.
      */
-    const fillField = async (doc, fieldId, value, { timeout = TIMEOUTS.normal, required = true, retries = 2 } = {}) => {
+    const fillField = async (doc, fieldId, value, { timeout = TIMEOUTS.normal, required = true, retries = 2, persistMs = 0 } = {}) => {
         const stringValue = String(value);
         let field = null;
 
@@ -324,17 +346,29 @@
         };
 
         // Uygulama değeri temizlediyse "boş gördü" demektir; biçimi değiştirdiyse kabul.
-        const valueWasLost = () => stringValue.trim() !== '' && String(field.value).trim() === '';
+        // Element değiştirilmiş olabilir; her kontrol güncel elementi okur.
+        const valueWasLost = () => {
+            const current = doc.getElementById(fieldId);
+            return stringValue.trim() !== '' && (!current || String(current.value).trim() === '');
+        };
 
         for (let attempt = 0; attempt <= retries; attempt++) {
+            // Sayfa alanı yeniden oluşturmuş olabilir; bayat referansla yazma.
+            field = doc.getElementById(fieldId) || field;
+
             if (attempt === 1) typeCharacterByCharacter();
             else bulkWrite(attempt === 0);
 
             await waitForDomSettled(doc, { quietMs: 120, timeout: 1500 });
 
             if (!valueWasLost()) {
-                log(`#${fieldId} alanı dolduruldu: ${field.value}`);
-                return field;
+                if (persistMs > 0 && !(await waitForValueToPersist(doc, fieldId, persistMs))) {
+                    log(`#${fieldId} değeri kısa süre sonra temizlendi (deneme ${attempt + 1}/${retries + 1}), tekrar deneniyor...`);
+                    continue;
+                }
+                const current = doc.getElementById(fieldId) || field;
+                log(`#${fieldId} alanı dolduruldu: ${current.value}`);
+                return current;
             }
             log(`#${fieldId} alanı doldurulduktan sonra boşaldı (deneme ${attempt + 1}/${retries + 1}), tekrar deneniyor...`);
         }
@@ -473,6 +507,27 @@
             label: `'${urlPart}' içeren görünür iframe`
         }
     );
+
+    /**
+     * Iframe'in içeriği yüklenip DOM'u durulana kadar bekler.
+     * Eski uygulama alanları HTML ile hemen basıyor, handler'ları sonradan bağlıyor;
+     * sadece elementin varlığı yeterli değil.
+     */
+    const waitForIframeReady = async (urlPart, timeout = TIMEOUTS.long) => {
+        const doc = await waitFor(() => {
+            const current = findTargetIframe(urlPart);
+            if (!current || !current.body) return null;
+            return (current.readyState === 'interactive' || current.readyState === 'complete') ? current : null;
+        }, {
+            root: document.documentElement,
+            interval: 200,
+            timeout,
+            label: `'${urlPart}' iframe'i (içerik hazır)`
+        });
+
+        await waitForDomSettled(doc, { quietMs: 300, timeout: 8000 });
+        return doc;
+    };
 
     /* =====================================================================
      * 4. Dropdown ve alan yardımcıları
@@ -703,13 +758,18 @@
         await waitForButtonClickable(targetIframeDoc, 'B_29');
         clickButtonWithId(targetIframeDoc, 'B_29');
 
-        const obsIframeDoc = await waitForIframe('ggbs.ithalat.ithalatOBSorgulama.html');
-        log('OBS sorgulama iframe\'i bulundu ve görünür');
+        const obsIframeDoc = await waitForIframeReady('ggbs.ithalat.ithalatOBSorgulama.html');
+        log('OBS sorgulama iframe\'i hazır');
 
-        const inputField = await waitFor(() => {
+        const waitForInput = () => waitFor(() => {
             const field = obsIframeDoc.getElementById('F_32');
             return field && !field.disabled ? field : null;
         }, { root: obsIframeDoc.body || obsIframeDoc.documentElement, label: '#F_32 alanı (etkin)' });
+
+        const inputField = await waitForInput();
+        // Alan görünse de sayfanın kendi başlatması bitmemiş olabilir; bir tur daha bekle.
+        await waitForDomSettled(obsIframeDoc, { quietMs: 300, timeout: 8000 });
+        await waitForInput();
         log('F_32 input alanı hazır');
 
         inputField.focus();
@@ -726,8 +786,16 @@
             throw new Error('Hatalı önbildirim formatı');
         }
 
-        await fillField(obsIframeDoc, 'F_32', userInput.trim());
+        // persistMs: hızlı yazıp gönderilirse sayfanın sonradan değeri sıfırlaması engellenir.
+        await fillField(obsIframeDoc, 'F_32', userInput.trim(), { persistMs: 1500 });
         log('F_32 input alanına metin girildi: ' + userInput.trim());
+
+        // Sorgu öncesi son kontrol: geç gelen init değeri temizlediyse tekrar doldur.
+        const fieldBeforeQuery = obsIframeDoc.getElementById('F_32');
+        if (!fieldBeforeQuery || String(fieldBeforeQuery.value).trim() === '') {
+            log('F_32 sorgu öncesi boşalmış, tekrar dolduruluyor...');
+            await fillField(obsIframeDoc, 'F_32', userInput.trim(), { persistMs: 800 });
+        }
 
         await waitForButtonClickable(obsIframeDoc, 'B_21');
         clickButtonWithId(obsIframeDoc, 'B_21');
@@ -1047,7 +1115,7 @@
                 log('RADIO245 bulunamadı');
             }
 
-            await fillField(doc, 'F_261', currentDate);
+            await fillField(doc, 'F_261', currentDate, { persistMs: 1000 });
 
             // Eski davranış: tarih alanından sonra odak başka alana geçsin.
             const field264 = doc.getElementById('F_264');
