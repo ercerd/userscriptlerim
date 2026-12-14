@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.41
+// @version      1.42
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -1109,6 +1109,39 @@
      * 11. Kenar çubuğu
      * =================================================================== */
 
+    /**
+     * Yan yana iki satır buton: ana butonlar solda aynı genişlikte alt alta,
+     * ek butonlar sağda iki satırı dikeyde ortalayan tek sütun.
+     */
+    const renderPairedActions = (parentElement, mainButtons, extraButtons) => {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'paired-actions';
+
+        const mainColumn = document.createElement('div');
+        mainColumn.className = 'paired-main';
+        mainButtons.forEach(buttonInfo => {
+            const button = document.createElement('button');
+            button.className = 'normal-button';
+            button.innerText = buttonInfo.text;
+            button.addEventListener('click', buttonInfo.action);
+            mainColumn.appendChild(button);
+        });
+
+        const extrasColumn = document.createElement('div');
+        extrasColumn.className = 'paired-extras';
+        extraButtons.forEach(buttonInfo => {
+            const button = document.createElement('button');
+            button.innerText = buttonInfo.text;
+            button.addEventListener('click', buttonInfo.action);
+            if (buttonInfo.class) button.classList.add(buttonInfo.class);
+            extrasColumn.appendChild(button);
+        });
+
+        wrapper.appendChild(mainColumn);
+        if (extraButtons.length) wrapper.appendChild(extrasColumn);
+        parentElement.appendChild(wrapper);
+    };
+
     const addFloatingSidebar = () => {
         if (document.getElementById('floatingSidebar')) return;
 
@@ -1148,24 +1181,15 @@
         const groupedIframeActions = [
             {
                 groupName: 'İthalat İşlemleri',
+                // Ek2 satırlarının sağında, iki satırı ortalayan tek Ony/Ekle sütunu.
+                sharedExtras: [
+                    { text: 'Ony', action: onyButtonAction },
+                    { text: 'Ekle', action: ekleButtonAction }
+                ],
                 buttons: [
                     { text: 'İthalat Aç', action: findAndClickIthalat },
-                    {
-                        text: 'Ek2 ve Gıda San.',
-                        action: button1Action,
-                        additionalButtons: [
-                            { text: 'Ony', action: onyButtonAction, shared: true },
-                            { text: 'Ekle', action: ekleButtonAction, shared: true }
-                        ]
-                    },
-                    {
-                        text: 'Ek2 ve Piy. Arz.',
-                        action: button2Action,
-                        additionalButtons: [
-                            { text: 'Ony', action: onyButtonAction, shared: true },
-                            { text: 'Ekle', action: ekleButtonAction, shared: true }
-                        ]
-                    }
+                    { text: 'Ek2 ve Gıda San.', action: button1Action, paired: true },
+                    { text: 'Ek2 ve Piy. Arz.', action: button2Action, paired: true }
                 ]
             },
             {
@@ -1222,10 +1246,21 @@
             groupTitle.innerText = group.groupName;
             groupDiv.appendChild(groupTitle);
 
-            // shared: true olan ek butonlar grupta yalnızca bir kez gösterilir.
-            const renderedSharedExtras = new Set();
+            // paired: true olan butonlar tek bir yan yana blokta toplanır.
+            let pairedRendered = false;
 
             group.buttons.forEach(buttonInfo => {
+                if (buttonInfo.paired) {
+                    if (pairedRendered) return;
+                    pairedRendered = true;
+                    renderPairedActions(
+                        groupDiv,
+                        group.buttons.filter(info => info.paired),
+                        group.sharedExtras || []
+                    );
+                    return;
+                }
+
                 const buttonContainer = document.createElement('div');
                 buttonContainer.className = 'button-container';
                 buttonContainer.style.display = 'flex';
@@ -1240,11 +1275,6 @@
 
                 if (buttonInfo.additionalButtons) {
                     buttonInfo.additionalButtons.forEach(additionalButton => {
-                        if (additionalButton.shared) {
-                            const sharedKey = `${additionalButton.text}|${additionalButton.class || ''}`;
-                            if (renderedSharedExtras.has(sharedKey)) return;
-                            renderedSharedExtras.add(sharedKey);
-                        }
                         const addButton = document.createElement('button');
                         addButton.innerText = additionalButton.text;
                         addButton.addEventListener('click', additionalButton.action);
@@ -1357,6 +1387,37 @@
             font-size: 12px;
             min-width: 28px;
             min-height: 20px;
+        }
+        #floatingSidebar .paired-actions {
+            display: flex;
+            align-items: stretch;
+            gap: 2px;
+            margin-bottom: 1px;
+        }
+        #floatingSidebar .paired-main {
+            flex: 1 1 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+            min-width: 0;
+        }
+        #floatingSidebar .paired-main button {
+            width: 100%;
+            margin-bottom: 0;
+        }
+        #floatingSidebar .paired-extras {
+            flex: 0 0 auto;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            gap: 1px;
+        }
+        #floatingSidebar .paired-extras button {
+            min-width: 34px;
+            padding: 1px 3px;
+            font-size: 12px;
+            min-height: 20px;
+            margin-bottom: 0;
         }
         #floatingSidebar .onayla-button {
             background-color: #ff4444 !important;
