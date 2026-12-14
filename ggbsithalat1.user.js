@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.31
-// @description  Adds a sidebar with buttons to select specific values from dropdowns in any iframe and click a specific button (Test file for modern paste)
+// @version      1.41
+// @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
 // @match        http://172.20.20.104/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -19,165 +19,381 @@
 // @downloadURL  https://raw.githubusercontent.com/ercerd/userscriptlerim/master/ggbsithalat1.user.js
 // ==/UserScript==
 
-(function() {
+(function () {
     'use strict';
+
+    /* =====================================================================
+     * 0. Sabitler ve durum
+     * =================================================================== */
+
+    // Eski uygulama yavaş cevap verebildiği için cömert ama sınırlı süreler.
+    const TIMEOUTS = {
+        short: 5000,
+        normal: 15000,
+        long: 30000
+    };
+
+    // Ajax sonrası DOM'un durulması için varsayılan ayarlar.
+    const SETTLE = { quietMs: 200, timeout: 3000 };
 
     let currentDate = new Date().toLocaleDateString('en-GB').replace(/\//g, '.');
 
-    const selectDropdown = (iframeDocument, dropdownId, valueOrIndex, { byValue = false, delayMs = 0 } = {}) => {
-        return new Promise((resolve, reject) => {
-            try {
-                const dropdown = iframeDocument.getElementById(dropdownId);
-                if (!dropdown) {
-                    GM_log(`Dropdown with id ${dropdownId} not found.`);
-                    return reject(`Dropdown with id ${dropdownId} not found.`);
-                }
-                if (byValue) {
-                    dropdown.value = String(valueOrIndex);
-                } else {
-                    dropdown.selectedIndex = valueOrIndex;
-                }
-                triggerEvent(dropdown, 'change');
-                triggerEvent(dropdown, 'input');
-                GM_log(`${byValue ? 'Value' : 'Option'} ${valueOrIndex} selected in dropdown ${dropdownId}`);
-                setTimeout(() => resolve(true), delayMs);
-            } catch (error) {
-                GM_log(`Error selecting dropdown ${dropdownId}: ${error}`);
-                reject(error);
-            }
-        });
+    // Kenar çubuğundaki tarih düzenlenebilir; yıl buradan türetilir.
+    const getCurrentYear = () => {
+        const parts = String(currentDate).split('.');
+        if (parts.length === 3 && parts[2].length === 4) return parts[2];
+        return String(new Date().getFullYear());
     };
 
-    // Türkçe karakter normalizasyonu fonksiyonu
-    const normalizeTurkish = (text) => {
-        if (!text) return '';
-        const turkishMap = {
-            'İ': 'I', 'i': 'i',
-            'Ş': 'S', 'ş': 's',
-            'Ğ': 'G', 'ğ': 'g',
-            'Ü': 'U', 'ü': 'u',
-            'Ö': 'O', 'ö': 'o',
-            'Ç': 'C', 'ç': 'c',
-            'I': 'I', 'ı': 'i'
+    /* =====================================================================
+     * 1. Log, stil ve bildirim yardımcıları
+     * =================================================================== */
+
+    const log = (...args) => {
+        const message = args.map(arg => (arg instanceof Error ? arg.message : String(arg))).join(' ');
+        try {
+            if (typeof GM_log === 'function') GM_log(message);
+        } catch (error) { /* GM_log yoksa sorun değil */ }
+        try {
+            console.log('[GGBS]', message);
+        } catch (error) { /* konsol yoksa sorun değil */ }
+    };
+
+    const addStyle = (css) => {
+        try {
+            if (typeof GM_addStyle === 'function') {
+                GM_addStyle(css);
+                return;
+            }
+        } catch (error) { /* aşağıdaki yedeğe geç */ }
+        const style = document.createElement('style');
+        style.textContent = css;
+        (document.head || document.documentElement).appendChild(style);
+    };
+
+    // GM_log görünmediği için önemli hataları sayfada da göster.
+    const notify = (message, type = 'info', duration = 5000) => {
+        try {
+            let container = document.getElementById('ggbsToastContainer');
+            if (!container) {
+                container = document.createElement('div');
+                container.id = 'ggbsToastContainer';
+                document.body.appendChild(container);
+            }
+            const toast = document.createElement('div');
+            toast.className = `ggbs-toast ggbs-toast--${type}`;
+            toast.textContent = message;
+            container.appendChild(toast);
+            setTimeout(() => {
+                try { toast.remove(); } catch (error) { /* yoksay */ }
+            }, duration);
+        } catch (error) {
+            log(message);
+        }
+    };
+
+    /* =====================================================================
+     * 2. Genel yardımcılar: bekleme, görünürlük, olay, değer yazma
+     * =================================================================== */
+
+    /**
+     * Koşul sağlanana kadar bekler. MutationObserver + yoklama birlikte çalışır,
+     * böylece hem DOM eklemeleri hem de geç gelen özellik değişiklikleri yakalanır.
+     */
+    const waitFor = (predicate, { timeout = TIMEOUTS.normal, interval = 100, root = null, label = 'Koşul' } = {}) => new Promise((resolve, reject) => {
+        const target = root || document.body || document.documentElement;
+        const startedAt = Date.now();
+        let settled = false;
+        let observer = null;
+        let timer = null;
+
+        const finish = (ok, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearInterval(timer);
+            if (observer) observer.disconnect();
+            if (ok) resolve(value);
+            else reject(value);
         };
 
-        let normalized = text.toUpperCase();
-        for (let [turkish, latin] of Object.entries(turkishMap)) {
-            normalized = normalized.replace(new RegExp(turkish, 'g'), latin);
-        }
-        return normalized;
-    };
-
-    // YENİ FONKSİYON: Laboratuvar dropdown'ında metin bazlı arama yaparak seçim
-    const selectLabByText = (iframeDocument, dropdownId, searchText) => {
-        return new Promise((resolve, reject) => {
+        const check = () => {
+            if (settled) return;
+            let result = null;
             try {
-                const dropdown = iframeDocument.getElementById(dropdownId);
-                if (!dropdown) {
-                    GM_log(`Dropdown with id ${dropdownId} not found.`);
-                    return reject(`Dropdown with id ${dropdownId} not found.`);
-                }
-
-                const normalizedSearch = normalizeTurkish(searchText.trim());
-                let foundIndex = -1;
-
-                // Tüm seçenekleri dolaş ve eşleşen ilk seçeneği bul
-                for (let i = 0; i < dropdown.options.length; i++) {
-                    const optionText = normalizeTurkish(dropdown.options[i].text.trim());
-                    if (optionText.startsWith(normalizedSearch)) {
-                        foundIndex = i;
-                        GM_log(`Eşleşme bulundu: '${searchText}' -> '${dropdown.options[i].text}' (index: ${i})`);
-                        break;
-                    }
-                }
-
-                if (foundIndex === -1) {
-                    GM_log(`Lab code '${searchText}' not found in dropdown ${dropdownId}`);
-                    // Debug için tüm seçenekleri logla
-                    GM_log('Mevcut seçenekler:');
-                    for (let i = 0; i < dropdown.options.length; i++) {
-                        GM_log(`  [${i}] ${dropdown.options[i].text}`);
-                    }
-                    return reject(`Lab code '${searchText}' not found`);
-                }
-
-                dropdown.selectedIndex = foundIndex;
-                triggerEvent(dropdown, 'change');
-                triggerEvent(dropdown, 'input');
-                GM_log(`Lab '${searchText}' selected at index ${foundIndex} in dropdown ${dropdownId}`);
-                resolve(true);
+                result = predicate();
             } catch (error) {
-                GM_log(`Error selecting lab in dropdown ${dropdownId}: ${error}`);
-                reject(error);
+                // Yarım yüklenmiş doküman olabilir; bir sonraki denemede tekrar bakılır.
             }
+            if (result) {
+                finish(true, result);
+            } else if (Date.now() - startedAt >= timeout) {
+                finish(false, new Error(`${label} ${timeout} ms içinde bulunamadı`));
+            }
+        };
+
+        if (target && typeof MutationObserver !== 'undefined') {
+            observer = new MutationObserver(check);
+            observer.observe(target, { childList: true, subtree: true, attributes: true });
+        }
+        timer = setInterval(check, interval);
+        check();
+    });
+
+    /**
+     * Sabit süre beklemek yerine DOM hareketi durulana kadar bekler.
+     * quietMs boyunca değişiklik olmazsa veya timeout dolursa devam eder.
+     */
+    const waitForDomSettled = (doc, { quietMs = SETTLE.quietMs, timeout = SETTLE.timeout } = {}) => new Promise(resolve => {
+        const target = doc && (doc.body || doc.documentElement);
+        if (!target || typeof MutationObserver === 'undefined') {
+            resolve();
+            return;
+        }
+
+        const deadline = Date.now() + timeout;
+        let quietTimer = null;
+        let done = false;
+
+        const finish = () => {
+            if (done) return;
+            done = true;
+            observer.disconnect();
+            if (quietTimer) clearTimeout(quietTimer);
+            resolve();
+        };
+
+        const observer = new MutationObserver(() => {
+            if (quietTimer) clearTimeout(quietTimer);
+            if (Date.now() >= deadline) {
+                finish();
+                return;
+            }
+            quietTimer = setTimeout(finish, quietMs);
         });
-    };
 
-    const copyFieldValue = (iframeDocument, sourceFieldId, targetFieldId) => new Promise((resolve, reject) => {
-        try {
-            const sourceField = iframeDocument.getElementById(sourceFieldId);
-            const targetField = iframeDocument.getElementById(targetFieldId);
-            if (sourceField && targetField) {
-                targetField.value = sourceField.value;
-                triggerEvent(targetField, 'change');
-                triggerEvent(targetField, 'input');
-                GM_log(`Value copied from ${sourceFieldId} to ${targetFieldId}`);
-                resolve(true);
-            } else {
-                GM_log(`Source or target field not found`);
-                resolve(false);
-            }
-        } catch (error) {
-            GM_log('Error copying field value: ' + error);
-            reject(error);
-        }
+        observer.observe(target, { childList: true, subtree: true, attributes: true, characterData: false });
+        quietTimer = setTimeout(finish, quietMs);
     });
 
-    const isButtonDisabled = (button) => {
-        return button.disabled || button.getAttribute('disabled') !== null;
+    const isElementVisible = (element) => {
+        if (!element) return false;
+        const doc = element.ownerDocument || document;
+        const win = doc.defaultView || window;
+        let current = element;
+        while (current && current.nodeType === 1) {
+            try {
+                const style = win.getComputedStyle(current);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+            } catch (error) {
+                // Stil okunamazsa görünür varsay.
+            }
+            current = current.parentElement;
+        }
+        return true;
     };
 
-    const clickButtonWithId = (doc, buttonId) => new Promise((resolve, reject) => {
+    const isButtonDisabled = (button) => !!button && (button.disabled || button.getAttribute('disabled') !== null);
+
+    /**
+     * Olayı elementin kendi dokümanında ve bubble edecek şekilde üretir.
+     * Eski uygulama inline onchange/onblur handler'larına ve üst elementlere
+     * bağlı dinleyicilere güvendiği için bubble kritik.
+     */
+    const fire = (element, eventName, init = {}) => {
+        if (!element) return false;
+        const doc = element.ownerDocument || document;
+        const win = doc.defaultView || window;
+        let event = null;
+
         try {
-            const button = doc.getElementById(buttonId);
-            if (button) {
-                if (isButtonDisabled(button)) {
-                    GM_log(`${buttonId} ID'li düğme disabled olduğu için tıklanmadı.`);
-                    resolve(false);
-                    return;
-                }
-
-                let currentElement = button;
-                while (currentElement && currentElement !== doc) {
-                    if (window.getComputedStyle(currentElement).display === 'none') {
-                        GM_log(`${buttonId} ID'li düğme veya üst elementi display: none olduğu için tıklanmadı.`);
-                        resolve(false);
-                        return;
-                    }
-                    currentElement = currentElement.parentElement;
-                }
-
-                triggerEvent(button, 'mousedown');
-                triggerEvent(button, 'mouseup');
-                triggerEvent(button, 'click');
-                GM_log(`${buttonId} ID'li düğme tıklandı`);
-                resolve(true);
+            if (eventName === 'input' && typeof win.InputEvent === 'function') {
+                event = new win.InputEvent('input', {
+                    bubbles: true,
+                    cancelable: true,
+                    data: init.data != null ? String(init.data) : null,
+                    inputType: init.inputType || 'insertText'
+                });
+            } else if (/^key/.test(eventName) && typeof win.KeyboardEvent === 'function') {
+                const keyCode = init.keyCode || 0;
+                event = new win.KeyboardEvent(eventName, {
+                    bubbles: true,
+                    cancelable: true,
+                    key: init.key || 'Unidentified',
+                    code: init.code || '',
+                    keyCode,
+                    which: keyCode
+                });
+                try {
+                    Object.defineProperty(event, 'keyCode', { get: () => keyCode });
+                    Object.defineProperty(event, 'which', { get: () => keyCode });
+                } catch (error) { /* bazı tarayıcılar izin vermez */ }
+            } else if (/^(mouse|click)/.test(eventName) && typeof win.MouseEvent === 'function') {
+                event = new win.MouseEvent(eventName, { bubbles: true, cancelable: true, view: win });
             } else {
-                GM_log(`${buttonId} ID'li düğme bulunamadı`);
-                resolve(false);
+                event = new win.Event(eventName, { bubbles: true, cancelable: true });
             }
         } catch (error) {
-            GM_log('Düğmeye tıklama hatası: ' + error);
-            reject(error);
+            // Çok eski tarayıcı yedeği.
+            event = doc.createEvent('HTMLEvents');
+            event.initEvent(eventName, true, true);
         }
-    });
 
-    const openArea = (iframeDocument) => {
-        const areaDiv = iframeDocument.getElementById('AREADIV105');
-        if (areaDiv) {
-            areaDiv.style.display = 'block';
+        try {
+            element.dispatchEvent(event);
+            return true;
+        } catch (error) {
+            log(`Olay tetiklenemedi (${eventName}): ${error.message || error}`);
+            return false;
         }
     };
+
+    // Uygulamanın kendi value setter'ını atlayarak gerçek DOM setter'ını kullan.
+    const nativeSetValue = (element, value) => {
+        const doc = element.ownerDocument || document;
+        const win = doc.defaultView || window;
+        const stringValue = String(value);
+        let proto = null;
+
+        if (win.HTMLInputElement && element instanceof win.HTMLInputElement) proto = win.HTMLInputElement.prototype;
+        else if (win.HTMLTextAreaElement && element instanceof win.HTMLTextAreaElement) proto = win.HTMLTextAreaElement.prototype;
+        else if (win.HTMLSelectElement && element instanceof win.HTMLSelectElement) proto = win.HTMLSelectElement.prototype;
+
+        const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+        if (descriptor && descriptor.set) descriptor.set.call(element, stringValue);
+        else element.value = stringValue;
+    };
+
+    const blurField = (field) => {
+        const doc = field.ownerDocument || document;
+        try {
+            if (doc.activeElement === field && typeof field.blur === 'function') {
+                field.blur();
+                return;
+            }
+        } catch (error) { /* yoksay */ }
+        fire(field, 'blur');
+    };
+
+    /**
+     * Alanı doldurur ve uygulamanın değeri kabul edip etmediğini doğrular.
+     * Eski uygulamalar bazen değeri olaylar eksik geldiği için sıfırlar; bu
+     * durumda sırasıyla toplu yazma, karakter karakter yazma, sadece
+     * change+blur denenir.
+     */
+    const fillField = async (doc, fieldId, value, { timeout = TIMEOUTS.normal, required = true, retries = 2 } = {}) => {
+        const stringValue = String(value);
+        let field = null;
+
+        try {
+            field = await waitFor(() => {
+                const element = doc.getElementById(fieldId);
+                return element && !element.disabled ? element : null;
+            }, {
+                root: doc.body || doc.documentElement,
+                timeout,
+                label: `#${fieldId} alanı`
+            });
+        } catch (error) {
+            if (required) throw error;
+            log(`#${fieldId} alanı bulunamadı, atlanıyor.`);
+            return null;
+        }
+
+        if (field.readOnly) log(`#${fieldId} salt-okunur, yine de doldurulacak.`);
+
+        const bulkWrite = (withInput) => {
+            field.focus();
+            nativeSetValue(field, stringValue);
+            if (withInput) fire(field, 'input', { data: stringValue });
+            fire(field, 'change');
+            blurField(field);
+        };
+
+        const typeCharacterByCharacter = () => {
+            field.focus();
+            nativeSetValue(field, '');
+            for (const char of stringValue) {
+                fire(field, 'keydown', { key: char, keyCode: char.charCodeAt(0) });
+                fire(field, 'keypress', { key: char, keyCode: char.charCodeAt(0) });
+                nativeSetValue(field, field.value + char);
+                fire(field, 'input', { data: char });
+                fire(field, 'keyup', { key: char, keyCode: char.charCodeAt(0) });
+            }
+            fire(field, 'change');
+            blurField(field);
+        };
+
+        // Uygulama değeri temizlediyse "boş gördü" demektir; biçimi değiştirdiyse kabul.
+        const valueWasLost = () => stringValue.trim() !== '' && String(field.value).trim() === '';
+
+        for (let attempt = 0; attempt <= retries; attempt++) {
+            if (attempt === 1) typeCharacterByCharacter();
+            else bulkWrite(attempt === 0);
+
+            await waitForDomSettled(doc, { quietMs: 120, timeout: 1500 });
+
+            if (!valueWasLost()) {
+                log(`#${fieldId} alanı dolduruldu: ${field.value}`);
+                return field;
+            }
+            log(`#${fieldId} alanı doldurulduktan sonra boşaldı (deneme ${attempt + 1}/${retries + 1}), tekrar deneniyor...`);
+        }
+
+        throw new Error(`#${fieldId} alanına değer yazılamadı (uygulama değeri boş kabul ediyor)`);
+    };
+
+    const waitForElement = (doc, elementId, { timeout = TIMEOUTS.normal } = {}) => waitFor(
+        () => doc.getElementById(elementId),
+        { root: doc.body || doc.documentElement, timeout, label: `#${elementId} elementi` }
+    );
+
+    const waitForOptions = (doc, dropdownId, minCount = 1, { timeout = TIMEOUTS.normal } = {}) => waitFor(() => {
+        const dropdown = doc.getElementById(dropdownId);
+        return dropdown && dropdown.options && dropdown.options.length >= minCount ? dropdown : null;
+    }, { root: doc.body || doc.documentElement, timeout, label: `#${dropdownId} seçenekleri (${minCount}+)` });
+
+    const waitForButtonClickable = (doc, buttonId, timeout = TIMEOUTS.normal) => waitFor(() => {
+        const button = doc.getElementById(buttonId);
+        if (!button || isButtonDisabled(button) || !isElementVisible(button)) return null;
+        return button;
+    }, { root: doc.body || doc.documentElement, timeout, label: `#${buttonId} butonu (tıklanabilir)` });
+
+    const clickElement = (element) => {
+        if (!element) return false;
+        fire(element, 'mouseover');
+        fire(element, 'mousedown');
+        fire(element, 'mouseup');
+        try {
+            if (typeof element.click === 'function') element.click();
+            else fire(element, 'click');
+        } catch (error) {
+            fire(element, 'click');
+        }
+        return true;
+    };
+
+    const clickButtonWithId = (doc, buttonId) => {
+        const button = doc.getElementById(buttonId);
+        if (!button) {
+            log(`#${buttonId} butonu bulunamadı`);
+            return false;
+        }
+        if (isButtonDisabled(button)) {
+            log(`#${buttonId} butonu devre dışı, tıklanmadı`);
+            return false;
+        }
+        if (!isElementVisible(button)) {
+            log(`#${buttonId} butonu görünür değil, tıklanmadı`);
+            return false;
+        }
+        clickElement(button);
+        log(`#${buttonId} butonu tıklandı`);
+        return true;
+    };
+
+    /* =====================================================================
+     * 3. Iframe yardımcıları
+     * =================================================================== */
 
     const isIframeVisible = (iframe) => {
         try {
@@ -187,87 +403,203 @@
             const windowWidth = (window.innerWidth || document.documentElement.clientWidth);
             const vertInView = (rect.top <= windowHeight) && ((rect.top + rect.height) >= 0);
             const horInView = (rect.left <= windowWidth) && ((rect.left + rect.width) >= 0);
+            const style = window.getComputedStyle(iframe);
             return vertInView && horInView &&
-                   window.getComputedStyle(iframe).visibility !== 'hidden' &&
-                   window.getComputedStyle(iframe).display !== 'none' &&
-                   rect.width > 0 && rect.height > 0;
-        } catch (e) {
+                style.visibility !== 'hidden' &&
+                style.display !== 'none' &&
+                rect.width > 0 && rect.height > 0;
+        } catch (error) {
             return false;
         }
     };
 
     const findTargetIframe = (targetUrl) => {
         const iframes = document.getElementsByTagName('iframe');
-        for (let iframe of iframes) {
+        for (const iframe of iframes) {
             try {
-                if (iframe.contentDocument &&
-                    iframe.contentDocument.location.href.indexOf(targetUrl) !== -1 &&
+                const contentDoc = iframe.contentDocument;
+                if (contentDoc && contentDoc.location &&
+                    String(contentDoc.location.href).indexOf(targetUrl) !== -1 &&
                     isIframeVisible(iframe)) {
-                    return iframe.contentDocument;
+                    return contentDoc;
                 }
             } catch (error) {
-                GM_log('Error accessing iframe: ' + error);
+                log('iframe erişim hatası: ' + error);
+            }
+        }
+        return null;
+    };
+
+    const findElementInIframes = (doc, elementId) => {
+        if (!doc) return null;
+        const element = doc.getElementById(elementId);
+        if (element) return { document: doc, element };
+
+        const iframes = doc.getElementsByTagName('iframe');
+        for (let i = 0; i < iframes.length; i++) {
+            try {
+                const result = findElementInIframes(iframes[i].contentDocument, elementId);
+                if (result) return result;
+            } catch (error) {
+                log('iframe erişim hatası: ' + error);
             }
         }
         return null;
     };
 
     const findB9ButtonInIframes = (doc) => {
+        if (!doc) return null;
         const button = doc.getElementById('B_9');
         if (button) return { document: doc, button };
+
         const iframes = doc.getElementsByTagName('iframe');
         for (let i = 0; i < iframes.length; i++) {
             try {
                 const result = findB9ButtonInIframes(iframes[i].contentDocument);
                 if (result) return result;
             } catch (error) {
-                GM_log('Error accessing iframe: ' + error);
+                log('iframe erişim hatası: ' + error);
             }
         }
         return null;
     };
 
-    const waitForElement = (doc, elementId) => new Promise((resolve) => {
-        const observer = new MutationObserver(mutations => {
-            mutations.forEach(mutation => {
-                if (doc.getElementById(elementId)) {
-                    observer.disconnect();
-                    resolve();
-                }
-            });
-        });
-        observer.observe(doc.body, { childList: true, subtree: true });
-    });
+    const waitForIframe = (urlPart, timeout = TIMEOUTS.long) => waitFor(
+        () => findTargetIframe(urlPart),
+        {
+            root: document.documentElement,
+            interval: 300,
+            timeout,
+            label: `'${urlPart}' içeren görünür iframe`
+        }
+    );
 
-    // buttondokumanonayla için özel waitForElementWithTimeoutAndReject (bu orijinal betikteki gibi bırakıldı)
-    const waitForElementWithTimeoutAndReject = (doc, elementId, timeoutMs) => new Promise((resolve, reject) => {
-        const startTime = Date.now();
-        const observer = new MutationObserver(mutations => {
-            mutations.forEach(mutation => {
-                if (doc.getElementById(elementId)) {
-                    observer.disconnect();
-                    setTimeout(() => {
-                        doc.body.click(); // Element bulunduğunda manuel tıklama simülasyonu
-                        GM_log(`${elementId} bulundu, sayfaya manuel tıklama simüle edildi`);
-                        resolve();
-                    }, 250);
-                }
-            });
-        });
-        observer.observe(doc.body, { childList: true, subtree: true });
+    /* =====================================================================
+     * 4. Dropdown ve alan yardımcıları
+     * =================================================================== */
 
-        setTimeout(() => {
-            if (Date.now() - startTime >= timeoutMs) {
-                observer.disconnect();
-                GM_log(`${elementId} elementi ${timeoutMs} ms içinde bulunamadı`);
-                doc.body.click(); // Zaman aşımında manuel tıklama simülasyonu
-                GM_log(`${elementId} için zaman aşımı, sayfaya manuel tıklama simüle edildi`);
-                reject(new Error(`${elementId} zaman aşımına uğradı`));
+    const TURKISH_CHAR_MAP = {
+        'İ': 'I', 'I': 'I', 'ı': 'I',
+        'Ş': 'S', 'Ğ': 'G', 'Ü': 'U', 'Ö': 'O', 'Ç': 'C'
+    };
+
+    const normalizeTurkish = (text) => {
+        if (!text) return '';
+        return String(text)
+            .toUpperCase()
+            .replace(/[İIıŞĞÜÖÇ]/g, (char) => TURKISH_CHAR_MAP[char] || char)
+            .replace(/\s+/g, ' ')
+            .trim();
+    };
+
+    const selectDropdown = async (doc, dropdownId, valueOrIndex, {
+        byValue = false,
+        minOptions = 1,
+        timeout = TIMEOUTS.normal,
+        settle = true
+    } = {}) => {
+        const dropdown = await waitForOptions(doc, dropdownId, minOptions, { timeout });
+
+        let index = valueOrIndex;
+        if (byValue) {
+            const wanted = String(valueOrIndex);
+            index = await waitFor(() => {
+                const select = doc.getElementById(dropdownId);
+                if (!select || !select.options) return null;
+                const found = Array.prototype.findIndex.call(select.options, option => String(option.value) === wanted);
+                return found >= 0 ? found : null;
+            }, {
+                root: doc.body || doc.documentElement,
+                timeout,
+                label: `#${dropdownId} içindeki '${wanted}' seçeneği`
+            });
+        } else if (index < 0 || index >= dropdown.options.length) {
+            throw new Error(`#${dropdownId} için geçersiz seçenek sırası: ${index} (${dropdown.options.length} seçenek var)`);
+        }
+
+        // Uygulama select elementini yeniden oluşturmuş olabilir; güncel referansı kullan.
+        const select = doc.getElementById(dropdownId) || dropdown;
+        select.selectedIndex = index;
+        if (select.selectedIndex !== index) {
+            throw new Error(`#${dropdownId} alanında ${index}. seçenek seçilemedi`);
+        }
+
+        const selectedText = select.options[index] ? select.options[index].text : String(index);
+        fire(select, 'change');
+        fire(select, 'input');
+        if (settle) await waitForDomSettled(doc);
+        log(`#${dropdownId} alanında '${selectedText}' seçildi`);
+        return select.options[index] || null;
+    };
+
+    const selectLabByText = async (doc, dropdownId, searchText, { timeout = TIMEOUTS.normal } = {}) => {
+        const normalizedSearch = normalizeTurkish(searchText);
+        let match = null;
+
+        try {
+            match = await waitFor(() => {
+                const dropdown = doc.getElementById(dropdownId);
+                if (!dropdown || !dropdown.options || dropdown.options.length === 0) return null;
+
+                let exactIndex = -1;
+                let prefixIndex = -1;
+                for (let i = 0; i < dropdown.options.length; i++) {
+                    const optionText = normalizeTurkish(dropdown.options[i].text);
+                    if (optionText === normalizedSearch) {
+                        exactIndex = i;
+                        break;
+                    }
+                    if (prefixIndex === -1 && optionText.indexOf(normalizedSearch) === 0) {
+                        prefixIndex = i;
+                    }
+                }
+                const index = exactIndex >= 0 ? exactIndex : prefixIndex;
+                return index >= 0 ? { dropdown, index } : null;
+            }, {
+                root: doc.body || doc.documentElement,
+                timeout,
+                label: `#${dropdownId} içinde '${searchText}' laboratuvarı`
+            });
+        } catch (error) {
+            const dropdown = doc.getElementById(dropdownId);
+            if (dropdown && dropdown.options) {
+                log('Mevcut laboratuvar seçenekleri:');
+                for (let i = 0; i < dropdown.options.length; i++) log(`  [${i}] ${dropdown.options[i].text}`);
             }
-        }, timeoutMs);
-    });
+            throw error;
+        }
 
-    // Özel Modal Fonksiyonu
+        const labSelect = doc.getElementById(dropdownId) || match.dropdown;
+        const selectedText = labSelect.options[match.index] ? labSelect.options[match.index].text : String(match.index);
+        labSelect.selectedIndex = match.index;
+        fire(labSelect, 'change');
+        fire(labSelect, 'input');
+        await waitForDomSettled(doc);
+        log(`Laboratuvar '${selectedText}' seçildi (index: ${match.index})`);
+        return selectedText;
+    };
+
+    const copyFieldValue = async (doc, sourceFieldId, targetFieldId, options = {}) => {
+        const sourceField = doc.getElementById(sourceFieldId);
+        if (!sourceField) throw new Error(`#${sourceFieldId} kaynak alanı bulunamadı`);
+        return fillField(doc, targetFieldId, sourceField.value, options);
+    };
+
+    const openArea = async (doc, timeout = TIMEOUTS.short) => {
+        try {
+            const areaDiv = await waitForElement(doc, 'AREADIV105', { timeout });
+            if (areaDiv && areaDiv.style.display === 'none') areaDiv.style.display = 'block';
+            return areaDiv;
+        } catch (error) {
+            log('AREADIV105 bulunamadı, alan zaten açık olabilir.');
+            return null;
+        }
+    };
+
+    /* =====================================================================
+     * 5. Modal
+     * =================================================================== */
+
     function showCustomPrompt(message, defaultValue = '') {
         return new Promise((resolve) => {
             const modalOverlay = document.createElement('div');
@@ -355,917 +687,431 @@
             };
 
             inputField.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    okButton.click();
-                } else if (e.key === 'Escape') {
-                    cancelButton.click();
-                }
+                if (e.key === 'Enter') okButton.click();
+                else if (e.key === 'Escape') cancelButton.click();
             });
         });
     }
 
-
-    const waitForElementById = (doc, elementId, timeout = 10000) => new Promise((resolve, reject) => {
-        const check = () => doc.getElementById(elementId);
-        let element = check();
-        if (element) return resolve(element);
-
-        const observer = new MutationObserver(() => {
-            element = check();
-            if (element) {
-                observer.disconnect();
-                clearTimeout(timer);
-                resolve(element);
-            }
-        });
-        observer.observe(doc.body, { childList: true, subtree: true });
-        const timer = setTimeout(() => {
-            observer.disconnect();
-            reject(new Error(`Element with ID '${elementId}' not found within ${timeout}ms`));
-        }, timeout);
-    });
-
-    const waitForButtonClickable = (doc, buttonId, timeout = 10000) => {
-        return new Promise((resolve, reject) => {
-            const check = () => {
-                const button = doc.getElementById(buttonId);
-                if (!button || isButtonDisabled(button)) return null;
-
-                let currentElement = button;
-                while (currentElement && currentElement !== doc.body) {
-                    const style = window.getComputedStyle(currentElement);
-                    if (style.display === 'none' || style.visibility === 'hidden') {
-                        return null;
-                    }
-                    currentElement = currentElement.parentElement;
-                }
-                return button;
-            };
-
-            let element = check();
-            if (element) return resolve(element);
-
-            const observer = new MutationObserver(() => {
-                element = check();
-                if (element) {
-                    observer.disconnect();
-                    clearTimeout(timer);
-                    resolve(element);
-                }
-            });
-
-            observer.observe(doc.body, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ['disabled', 'style', 'class']
-            });
-
-            const timer = setTimeout(() => {
-                observer.disconnect();
-                reject(new Error(`Timeout waiting for button '${buttonId}' to become clickable within ${timeout}ms.`));
-            }, timeout);
-        });
-    };
-
-    const waitForIframe = (urlPart, timeout = 10000) => {
-        return new Promise((resolve, reject) => {
-            const check = () => findTargetIframe(urlPart);
-            let iframeDoc = check();
-            if (iframeDoc) return resolve(iframeDoc);
-
-            const interval = setInterval(() => {
-                iframeDoc = check();
-                if (iframeDoc) {
-                    clearInterval(interval);
-                    clearTimeout(timer);
-                    resolve(iframeDoc);
-                }
-            }, 500);
-
-            const timer = setTimeout(() => {
-                clearInterval(interval);
-                reject(new Error(`Timeout waiting for iframe with URL containing '${urlPart}'`));
-            }, timeout);
-        });
-    };
-
-    const findElementInIframes = (doc, elementId) => {
-        const element = doc.getElementById(elementId);
-        if (element) return { document: doc, element };
-
-        const iframes = doc.getElementsByTagName('iframe');
-        for (let i = 0; i < iframes.length; i++) {
-            try {
-                const result = findElementInIframes(iframes[i].contentDocument, elementId);
-                if (result) return result;
-            } catch (error) {
-                GM_log('Iframe erişim hatası: ' + error);
-            }
-        }
-        return null;
-    };
+    /* =====================================================================
+     * 6. İthalat işlemleri
+     * =================================================================== */
 
     const proceedWithIthalatIframe = async (targetIframeDoc) => {
-        try {
-            GM_log('İthalat iframe\'i bulundu. İşlemler başlıyor...');
+        log('İthalat iframe\'i bulundu. İşlemler başlıyor...');
 
-            const b29Button = await waitForButtonClickable(targetIframeDoc, 'B_29');
-            GM_log('B_29 butonu hazır ve aktif');
-            await clickButtonWithId(b29Button.ownerDocument, 'B_29');
+        await waitForButtonClickable(targetIframeDoc, 'B_29');
+        clickButtonWithId(targetIframeDoc, 'B_29');
 
-            const obsIframeDoc = await waitForIframe('ggbs.ithalat.ithalatOBSorgulama.html');
-            GM_log('ggbs.ithalat.ithalatOBSorgulama.html iframe\'i bulundu ve görünür');
+        const obsIframeDoc = await waitForIframe('ggbs.ithalat.ithalatOBSorgulama.html');
+        log('OBS sorgulama iframe\'i bulundu ve görünür');
 
-            const inputField = await waitForElementById(obsIframeDoc, 'F_32');
-            GM_log('F_32 input alanı bulundu');
+        const inputField = await waitFor(() => {
+            const field = obsIframeDoc.getElementById('F_32');
+            return field && !field.disabled ? field : null;
+        }, { root: obsIframeDoc.body || obsIframeDoc.documentElement, label: '#F_32 alanı (etkin)' });
+        log('F_32 input alanı hazır');
 
-            if (inputField.disabled) {
-                GM_log('F_32 input alanı disabled. Etkinleşmesi bekleniyor...');
-                await new Promise(resolve => {
-                    const observer = new MutationObserver(() => {
-                        if (!inputField.disabled) {
-                            observer.disconnect();
-                            resolve();
-                        }
-                    });
-                    observer.observe(inputField, { attributes: true, attributeFilter: ['disabled'] });
-                });
-                GM_log('F_32 input alanı etkinleşti.');
-            }
+        inputField.focus();
+        const onbildirimRegex = /^\d{2}-\d{6,8}-\d{1,4}$/;
+        const userInput = await showCustomPrompt('Lütfen Önbildirim numarasını giriniz (örn. 20-110236-300). Panodan yapıştırmak için Ctrl+V kullanın:');
 
-            // Her zaman modal göster — Firefox/Chrome clipboard uyumsuzluğunu önler
-            inputField.focus();
-            const onbildirimRegex = /^\d{2}-\d{6,8}-\d{1,4}$/;
-
-            const userInput = await showCustomPrompt('Lütfen Önbildirim numarasını giriniz (örn. 20-110236-300). Panodan yapıştırmak için Ctrl+V kullanın:');
-            if (userInput && onbildirimRegex.test(userInput.trim())) {
-                inputField.value = userInput.trim();
-                triggerEvent(inputField, 'change');
-                triggerEvent(inputField, 'input');
-                GM_log('F_32 input alanına metin girildi: ' + userInput.trim());
-            } else if (userInput) {
-                GM_log('Girilen metin önbildirim formatında değil: ' + userInput);
-                alert('Hatalı format! Lütfen doğru formatta bir önbildirim numarası girin (örn. 20-110236-300).');
-                throw new Error('Hatalı önbildirim formatı');
-            } else {
-                GM_log('Kullanıcı metin girmedi veya iptal etti.');
-                throw new Error('Metin girilmedi');
-            }
-
-            const b21Button = await waitForButtonClickable(obsIframeDoc, 'B_21');
-            GM_log('B_21 butonu hazır ve aktif');
-            await clickButtonWithId(b21Button.ownerDocument, 'B_21');
-            GM_log('B_21 butonu tıklandı');
-
-            const b197Button = await waitForButtonClickable(obsIframeDoc, 'B_197');
-            GM_log('B_197 butonu hazır ve aktif');
-            await clickButtonWithId(b197Button.ownerDocument, 'B_197');
-            GM_log('B_197 butonu tıklandı');
-
-        } catch (error) {
-            GM_log(`proceedWithIthalatIframe içinde hata: ${error.message}`);
-            throw error;
+        if (!userInput) {
+            log('Kullanıcı metin girmedi veya iptal etti.');
+            throw new Error('Metin girilmedi');
         }
+        if (!onbildirimRegex.test(userInput.trim())) {
+            log('Girilen metin önbildirim formatında değil: ' + userInput);
+            alert('Hatalı format! Lütfen doğru formatta bir önbildirim numarası girin (örn. 20-110236-300).');
+            throw new Error('Hatalı önbildirim formatı');
+        }
+
+        await fillField(obsIframeDoc, 'F_32', userInput.trim());
+        log('F_32 input alanına metin girildi: ' + userInput.trim());
+
+        await waitForButtonClickable(obsIframeDoc, 'B_21');
+        clickButtonWithId(obsIframeDoc, 'B_21');
+        log('B_21 butonu tıklandı');
+
+        await waitForButtonClickable(obsIframeDoc, 'B_197');
+        clickButtonWithId(obsIframeDoc, 'B_197');
+        log('B_197 butonu tıklandı');
     };
 
     const findAndClickIthalat = async () => {
         try {
-            let ithalatIframeDoc = findTargetIframe('ggbs.ithalat.ithalat.html');
-            if (ithalatIframeDoc) {
-                GM_log('ggbs.ithalat.ithalat.html iframe\'i zaten açık ve görünür, üst ve alt menü adımları atlanıyor');
-                await proceedWithIthalatIframe(ithalatIframeDoc);
+            const existingIframe = findTargetIframe('ggbs.ithalat.ithalat.html');
+            if (existingIframe) {
+                log('İthalat iframe\'i zaten açık, menü adımları atlanıyor');
+                await proceedWithIthalatIframe(existingIframe);
                 return;
             }
 
-            GM_log('ggbs.ithalat.ithalat.html iframe\'i açık veya görünür değil, menü adımları çalıştırılacak');
+            log('İthalat iframe\'i kapalı, menü adımları çalıştırılacak');
 
-            const topMenuResult = await new Promise((resolve, reject) => {
-                const check = () => findElementInIframes(document, 'CASAMENU2TOPTEXT_57');
-                let result = check();
-                if (result) return resolve(result);
-
-                const observer = new MutationObserver(() => {
-                    result = check();
-                    if (result) {
-                        observer.disconnect();
-                        clearTimeout(timer);
-                        resolve(result);
-                    }
-                });
-                observer.observe(document.body, { childList: true, subtree: true });
-                const timer = setTimeout(() => {
-                    observer.disconnect();
-                    reject(new Error('Üst menü öğesi (CASAMENU2TOPTEXT_57) 10 saniye içinde bulunamadı'));
-                }, 10000);
+            const topMenuResult = await waitFor(() => findElementInIframes(document, 'CASAMENU2TOPTEXT_57'), {
+                root: document.documentElement,
+                label: 'üst menü (CASAMENU2TOPTEXT_57)'
             });
+            const topMenuLink = topMenuResult.element.querySelector('a');
+            if (!topMenuLink) throw new Error('Üst menü içindeki <a> etiketi bulunamadı');
 
-            const { document: topIframeDoc, element: topMenuItem } = topMenuResult;
-            const topMenuLink = topMenuItem.querySelector('a');
-            if (!topMenuLink) {
-                throw new Error('Üst menü içindeki <a> etiketi bulunamadı');
-            }
-
-            triggerEvent(topMenuLink, 'mouseover');
-            await new Promise(r => setTimeout(r, 100));
+            fire(topMenuLink, 'mouseover');
+            await waitForDomSettled(document, { quietMs: 100, timeout: 1000 });
             topMenuLink.click();
-            GM_log('Üst menü (İthalat) tıklandı');
+            log('Üst menü (İthalat) tıklandı');
 
-            const subMenuResult = await new Promise((resolve, reject) => {
-                const check = () => {
-                    const res = findElementInIframes(document, 'MENULNK_L1_C58');
-                    if (res && res.element.offsetParent !== null) {
-                        return res;
-                    }
-                    return null;
-                };
-                let result = check();
-                if (result) return resolve(result);
-
-                const observer = new MutationObserver(() => {
-                    result = check();
-                    if (result) {
-                        observer.disconnect();
-                        clearTimeout(timer);
-                        resolve(result);
-                    }
-                });
-                observer.observe(document.body, { childList: true, subtree: true, attributes: true });
-                const timer = setTimeout(() => {
-                    observer.disconnect();
-                    reject(new Error('Alt menü (MENULNK_L1_C58) 10 saniye içinde bulunamadı veya görünür değil'));
-                }, 10000);
+            const subMenuResult = await waitFor(() => {
+                const result = findElementInIframes(document, 'MENULNK_L1_C58');
+                return result && result.element.offsetParent !== null ? result : null;
+            }, {
+                root: document.documentElement,
+                label: 'alt menü (MENULNK_L1_C58, görünür)'
             });
 
             subMenuResult.element.click();
-            GM_log('İthalat menü öğesi (MENULNK_L1_C58) tıklandı');
+            log('İthalat menü öğesi (MENULNK_L1_C58) tıklandı');
 
             const targetIframeDoc = await waitForIframe('ggbs.ithalat.ithalat.html');
-            GM_log('ggbs.ithalat.ithalat.html iframe\'i bulundu ve görünür');
-
             await proceedWithIthalatIframe(targetIframeDoc);
-
         } catch (error) {
-            GM_log(`findAndClickIthalat içinde hata: ${error.message}`);
-            alert(`Bir hata oluştu: ${error.message}`);
+            log('findAndClickIthalat hatası: ' + (error.message || error));
+            notify(`İthalat açılamadı: ${error.message || error}`, 'error');
         }
     };
 
-    const button1Action = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalat.html');
-        if (iframeDocument) {
-            selectDropdown(iframeDocument, 'CDYN_115', 3)
-                .then(result => result && selectDropdown(iframeDocument, 'CDYN_125', 1))
-                .then(result => {
-                    if (result) {
-                        const field75 = iframeDocument.getElementById('F_75');
-                        if (field75) {
-                            field75.value = currentDate;
-                            triggerEvent(field75, 'change');
-                            triggerEvent(field75, 'input');
-                            GM_log('F_75 alanına tarih dolduruldu: ' + currentDate);
-                        } else {
-                            GM_log('F_75 alanı bulunamadı');
-                        }
-                        const field58 = iframeDocument.getElementById('F_58');
-                        if (field58) {
-                            field58.value = `${currentDate} 09:00`;
-                            triggerEvent(field58, 'change');
-                            triggerEvent(field58, 'input');
-                            GM_log('F_58 alanına tarih dolduruldu: ' + `${currentDate} 09:00`);
-                        } else {
-                            GM_log('F_58 alanı bulunamadı');
-                        }
-                        return clickButtonWithId(iframeDocument, 'B_35');
-                    }
-                })
-                .catch(error => GM_log('Error performing actions for button 1: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
+    // Ek2 formu: CDYN_125 seçimi dışında iki buton aynı işi yapar.
+    const ithalatFormDoldur = async (cdyn125Index) => {
+        try {
+            const doc = findTargetIframe('ggbs.ithalat.ithalat.html');
+            if (!doc) throw new Error('İthalat iframe\'i bulunamadı veya görünür değil');
+
+            await selectDropdown(doc, 'CDYN_115', 3);
+            await selectDropdown(doc, 'CDYN_125', cdyn125Index);
+            await fillField(doc, 'F_75', currentDate);
+            await fillField(doc, 'F_58', `${currentDate} 09:00`);
+
+            await waitForButtonClickable(doc, 'B_35');
+            clickButtonWithId(doc, 'B_35');
+        } catch (error) {
+            log('İthalat formu doldurulamadı: ' + (error.message || error));
+            notify(`İthalat formu: ${error.message || error}`, 'error');
         }
     };
+
+    const button1Action = () => ithalatFormDoldur(1);
+    const button2Action = () => ithalatFormDoldur(3);
 
     const onyButtonAction = () => {
         const result = findB9ButtonInIframes(document);
-        if (result) {
-            clickButtonWithId(result.document, 'B_9')
-                .then((clicked) => {
-                    if (clicked) {
-                        GM_log('B_9 button clicked successfully');
-                    }
-                })
-                .catch(error => GM_log('Error clicking B_9 button: ' + error));
-        } else {
-            GM_log('B_9 button not found in any iframe');
+        if (!result) {
+            log('B_9 butonu hiçbir iframe içinde bulunamadı');
+            return;
+        }
+        clickButtonWithId(result.document, 'B_9');
+    };
+
+    const ekleButtonAction = () => clickButtonInIframe('ggbs.ithalat.ithalat.html', 'B_309', 'İthalat ekle');
+
+    /* =====================================================================
+     * 7. Onay işlemleri
+     * =================================================================== */
+
+    const button3Action = async () => {
+        try {
+            const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
+
+            await openArea(doc);
+            await selectDropdown(doc, 'CDYN_92', 1);
+            await copyFieldValue(doc, 'F_57', 'F_81');
+
+            await waitForButtonClickable(doc, 'B_26');
+            clickButtonWithId(doc, 'B_26');
+        } catch (error) {
+            log('button3Action hatası: ' + (error.message || error));
+            notify(`Onay işlemi: ${error.message || error}`, 'error');
         }
     };
 
-    const button2Action = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalat.html');
-        if (iframeDocument) {
-            selectDropdown(iframeDocument, 'CDYN_115', 3)
-                .then(result => result && selectDropdown(iframeDocument, 'CDYN_125', 3))
-                .then(result => {
-                    if (result) {
-                        const field75 = iframeDocument.getElementById('F_75');
-                        if (field75) {
-                            field75.value = currentDate;
-                            triggerEvent(field75, 'change');
-                            triggerEvent(field75, 'input');
-                            GM_log('F_75 alanına tarih dolduruldu: ' + currentDate);
-                        } else {
-                            GM_log('F_75 alanı bulunamadı');
-                        }
-                        const field58 = iframeDocument.getElementById('F_58');
-                        if (field58) {
-                            field58.value = `${currentDate} 09:00`;
-                            triggerEvent(field58, 'change');
-                            triggerEvent(field58, 'input');
-                            GM_log('F_58 alanına tarih dolduruldu: ' + `${currentDate} 09:00`);
-                        } else {
-                            GM_log('F_58 alanı bulunamadı');
-                        }
-                        return clickButtonWithId(iframeDocument, 'B_35');
-                    }
-                })
-                .catch(error => GM_log('Error performing actions for button 2: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
+    const button4Action = async () => {
+        try {
+            const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
+
+            await openArea(doc);
+
+            await waitForButtonClickable(doc, 'RADIO122');
+            clickButtonWithId(doc, 'RADIO122');
+
+            await waitForOptions(doc, 'CDYN_126', 2);
+            await selectDropdown(doc, 'CDYN_126', 1);
+            await fillField(doc, 'F_129', currentDate);
+
+            await waitForButtonClickable(doc, 'RADIO147');
+            clickButtonWithId(doc, 'RADIO147');
+
+            await waitForButtonClickable(doc, 'RADIO174');
+            clickButtonWithId(doc, 'RADIO174');
+
+            await waitForDomSettled(doc);
+            await fillField(doc, 'F_150', currentDate);
+        } catch (error) {
+            log('button4Action hatası: ' + (error.message || error));
+            notify(`Analiz işlemi: ${error.message || error}`, 'error');
         }
     };
 
-    const button3Action = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
-        if (iframeDocument) {
-            openArea(iframeDocument);
-            selectDropdown(iframeDocument, 'CDYN_92', 1)
-                .then(result => result && copyFieldValue(iframeDocument, 'F_57', 'F_81'))
-                .then(result => result && clickButtonWithId(iframeDocument, 'B_26'))
-                .catch(error => GM_log('Error performing actions for button 3: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
+    const buttondokumanonayla = async () => {
+        try {
+            const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
 
-    const button4Action = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
-        if (iframeDocument) {
-            openArea(iframeDocument);
-            clickButtonWithId(iframeDocument, 'RADIO122')
-                .then(() => waitForElement(iframeDocument, 'CDYN_126'))
-                .then(() => selectDropdown(iframeDocument, 'CDYN_126', 1))
-                .then(() => {
-                    const field129 = iframeDocument.getElementById('F_129');
-                    if (field129) {
-                        field129.value = currentDate;
-                        triggerEvent(field129, 'change');
-                        triggerEvent(field129, 'input');
-                        GM_log('F_129 alanına tarih dolduruldu: ' + currentDate);
-                    } else {
-                        GM_log('F_129 alanı bulunamadı');
-                    }
-                    return waitForElement(iframeDocument, 'RADIO147');
-                })
-                .then(() => clickButtonWithId(iframeDocument, 'RADIO147'))
-                .then(() => waitForElement(iframeDocument, 'RADIO174'))
-                .then(() => clickButtonWithId(iframeDocument, 'RADIO174'))
-                .then(() => {
-                    return new Promise((resolve) => {
-                        setTimeout(() => {
-                            const field150 = iframeDocument.getElementById('F_150');
-                            if (field150) {
-                                GM_log('F_150 doldurulmadan önceki değer: ' + field150.value);
-                                field150.value = currentDate;
-                                triggerEvent(field150, 'change');
-                                triggerEvent(field150, 'input');
-                                triggerEvent(field150, 'blur');
-                                GM_log('F_150 alanına tarih dolduruldu: ' + currentDate);
-                                GM_log('F_150 doldurulduktan sonraki değer: ' + field150.value);
-                            } else {
-                                GM_log('F_150 alanı bulunamadı');
-                            }
-                            resolve();
-                        }, 500);
-                    });
-                })
-                .catch(error => GM_log('Error performing actions for button 4: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
+            await openArea(doc);
 
-    const button5Action = () => {
-        const iframeDocument = findTargetIframe('ggbs.denetim.denetleme.html');
-        if (iframeDocument) {
-            const inputValue = prompt("Lütfen Önbildirim Numarasını Girin:");
-            if (inputValue === null || inputValue.trim() === "") {
-                alert("Geçerli bir değer girilmedi. İşlem iptal edildi.");
+            await waitForButtonClickable(doc, 'RADIO122');
+            clickButtonWithId(doc, 'RADIO122');
+
+            await waitForOptions(doc, 'CDYN_126', 2);
+            await selectDropdown(doc, 'CDYN_126', 2);
+            await fillField(doc, 'F_129', currentDate);
+
+            await waitForElement(doc, 'B_32');
+
+            if (!confirm('ID numarası verilecek; emin misiniz?')) {
+                log('İşlem kullanıcı tarafından iptal edildi.');
                 return;
             }
+            clickButtonWithId(doc, 'B_32');
+        } catch (error) {
+            log('buttondokumanonayla hatası: ' + (error.message || error));
+            notify(`Doküman onaylanamadı: ${error.message || error}`, 'error');
+        }
+    };
+
+    const denAcButtonAction = () => clickButtonInIframe('ggbs.ithalat.ithalatOnay.html', 'B_189', 'Denetim sayfası aç');
+
+    /* =====================================================================
+     * 8. Denetim işlemleri
+     * =================================================================== */
+
+    const button5Action = async () => {
+        try {
+            const doc = findTargetIframe('ggbs.denetim.denetleme.html');
+            if (!doc) throw new Error('Denetim iframe\'i bulunamadı veya görünür değil');
+
+            const inputValue = prompt('Lütfen Önbildirim Numarasını Girin:');
+            if (inputValue === null || inputValue.trim() === '') {
+                alert('Geçerli bir değer girilmedi. İşlem iptal edildi.');
+                return;
+            }
+
             const startDate = `${currentDate} 09:00`;
             const endDate = `${currentDate} 18:00`;
 
-            selectDropdown(iframeDocument, 'CDYN_274', 2)
-                .then(() => {
-                    const field57 = iframeDocument.getElementById('F_57');
-                    if (field57) {
-                        field57.value = '';
-                        triggerEvent(field57, 'change');
-                        triggerEvent(field57, 'input');
-                        field57.value = inputValue;
-                        triggerEvent(field57, 'change');
-                        triggerEvent(field57, 'input');
-                    } else {
-                        GM_log('Field F_57 not found');
-                    }
-                    const field253 = iframeDocument.getElementById('F_253');
-                    if (field253) {
-                        field253.value = startDate;
-                        triggerEvent(field253, 'change');
-                        triggerEvent(field253, 'input');
-                    } else {
-                        GM_log('Field F_253 not found');
-                    }
-                    const field256 = iframeDocument.getElementById('F_256');
-                    if (field256) {
-                        field256.value = endDate;
-                        triggerEvent(field256, 'change');
-                        triggerEvent(field256, 'input');
-                    } else {
-                        GM_log('Field F_256 not found');
-                    }
-                    return clickButtonWithId(iframeDocument, 'B_335');
-                })
-                .catch(error => GM_log('Error performing actions for button 5: ' + error));
-        } else {
-            GM_log('Target iframe for denetim not found or not visible');
+            await selectDropdown(doc, 'CDYN_274', 2);
+            await fillField(doc, 'F_57', '');
+            await fillField(doc, 'F_57', inputValue);
+            await fillField(doc, 'F_253', startDate);
+            await fillField(doc, 'F_256', endDate);
+
+            await waitForButtonClickable(doc, 'B_335');
+            clickButtonWithId(doc, 'B_335');
+        } catch (error) {
+            log('button5Action hatası: ' + (error.message || error));
+            notify(`Denetim işlemi: ${error.message || error}`, 'error');
         }
     };
 
-    const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const denetimekleButtonAction = () => clickButtonInIframe('ggbs.denetim.denetleme.html', 'B_23', 'Denetim ekle');
 
-    const numuneGenelBilgiler = async (iframeDocument) => {
-        if (!iframeDocument) {
-            GM_log('Target iframe for Numune Genel Bilgiler not found or not visible');
-            return Promise.reject('Target iframe not found');
+    const numuneeklebuttonaction = async () => {
+        try {
+            const doc = findTargetIframe('ggbs.denetim.denetleme.html');
+            if (!doc) throw new Error('Denetim iframe\'i bulunamadı veya görünür değil');
+
+            const numunelerTab = doc.getElementById('TPTD3308');
+            if (numunelerTab) {
+                clickElement(numunelerTab);
+
+                // C ve C_308 eski uygulamada iframe penceresinde tanımlı olabilir.
+                const win = doc.defaultView || window;
+                const C = win.C || window.C;
+                const C308 = typeof win.C_308 !== 'undefined' ? win.C_308 : window.C_308;
+                if (C && typeof C.showPageTABAREA === 'function' && typeof C308 !== 'undefined') {
+                    C.showPageTABAREA(C308, 2);
+                }
+            }
+
+            await waitForButtonClickable(doc, 'B_380');
+            clickButtonWithId(doc, 'B_380');
+        } catch (error) {
+            log('numuneeklebuttonaction hatası: ' + (error.message || error));
+            notify(`Numune ekle: ${error.message || error}`, 'error');
         }
-        const combinedInput = prompt("Lütfen mühür numarasını, firma adının ilk üç harfini ve numunenin alındığı bölümü aralarında virgül olacak şekilde girin (örn. 33-25-00001, ABC, A Antrepo):");
-        if (combinedInput === null || combinedInput.trim() === "") {
-            alert("Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.");
-            return Promise.reject('Input cancelled');
+    };
+
+    /* =====================================================================
+     * 9. Numune işlemleri
+     * =================================================================== */
+
+    const numuneGenelBilgiler = async (doc) => {
+        if (!doc) throw new Error('Numune iframe\'i bulunamadı');
+
+        const combinedInput = prompt('Lütfen mühür numarasını, firma adının ilk üç harfini ve numunenin alındığı bölümü aralarında virgül olacak şekilde girin (örn. 33-25-00001, ABC, A Antrepo):');
+        if (combinedInput === null || combinedInput.trim() === '') {
+            alert('Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.');
+            throw new Error('Girdi iptal edildi');
         }
+
         const [muhurNo, firmaIlkUcHarf, numuneBolum] = combinedInput.split(',').map(item => item.trim());
         if (!muhurNo || !firmaIlkUcHarf || !numuneBolum) {
-            alert("Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.");
-            return Promise.reject('Invalid input');
+            alert('Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.');
+            throw new Error('Geçersiz girdi');
         }
-        const field58 = iframeDocument.getElementById('F_58');
-        if (field58) {
-            field58.value = muhurNo;
-            triggerEvent(field58, 'change');
-            triggerEvent(field58, 'input');
-        }
-        const field55 = iframeDocument.getElementById('F_55');
-        if (field55) {
-            const muhurSon6Hane = muhurNo.slice(-6);
-            field55.value = `33-2026-iee-${firmaIlkUcHarf}-${muhurSon6Hane}`;
-            triggerEvent(field55, 'change');
-            triggerEvent(field55, 'input');
-        }
-        const field161 = iframeDocument.getElementById('F_161');
-        if (field161) {
-            field161.value = numuneBolum;
-            triggerEvent(field161, 'change');
-            triggerEvent(field161, 'input');
-        }
-        await delay(300); // Ajax güncellemelerini bekle
-        return selectDropdown(iframeDocument, 'CDYN_117', 1, { delayMs: 400 });
-    };
 
-    // DEĞİŞTİRİLDİ: Artık index yerine metin bazlı arama yapıyor
-    const triggerAdditionalButton = async (iframeDocument, searchText) => {
-        if (!searchText || !iframeDocument) {
-            GM_log('Invalid searchText or iframeDocument for triggerAdditionalButton');
-            return;
-        }
+        await fillField(doc, 'F_58', muhurNo);
+        // Yıl artık gömülü değil; kenar çubuğundaki tarihten türetilir.
+        await fillField(doc, 'F_55', `33-${getCurrentYear()}-iee-${firmaIlkUcHarf}-${muhurNo.slice(-6)}`);
+        await fillField(doc, 'F_161', numuneBolum);
 
         try {
-            await selectLabByText(iframeDocument, 'CDYN_150', searchText);
-            GM_log(`Laboratuvar '${searchText}' başarıyla seçildi`);
+            await waitForOptions(doc, 'CDYN_117', 2);
+            await selectDropdown(doc, 'CDYN_117', 1);
         } catch (error) {
-            GM_log(`Laboratuvar seçiminde hata: ${error}`);
+            const dropdown = doc.getElementById('CDYN_117');
+            if (dropdown && dropdown.options.length > 0) {
+                log('CDYN_117 seçenekleri yüklenemedi, mevcut seçim korunuyor.');
+            } else {
+                throw error;
+            }
+        }
+    };
+
+    const triggerAdditionalButton = async (doc, searchText) => {
+        if (!searchText || !doc) {
+            log('Laboratuvar araması için metin veya doküman yok');
+            return;
+        }
+        try {
+            await selectLabByText(doc, 'CDYN_150', searchText);
+            log(`Laboratuvar '${searchText}' başarıyla seçildi`);
+        } catch (error) {
+            log(`Laboratuvar seçiminde hata: ${error.message || error}`);
+            notify(`Laboratuvar '${searchText}' bulunamadı`, 'warning');
             alert(`Laboratuvar metni '${searchText}' bulunamadı. Lütfen geçerli bir metin girin.`);
         }
     };
 
-    const numuneKgAction = async () => {
+    const numuneAction = async ({ cdyn135, cdyn137, cdyn144 }) => {
         try {
-            const iframeDocument = findTargetIframe('ggbs.numune.numune.html');
-            if (!iframeDocument) {
-                GM_log('Target iframe for KG Numune Bilgileri not found or not visible');
-                return;
-            }
-            
-            await numuneGenelBilgiler(iframeDocument);
-            
-            await selectDropdown(iframeDocument, 'CDYN_135', 1, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_137', 3, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_144', 3, { byValue: true, delayMs: 400 });
-            
-            await delay(300); // DOM ve Ajax için ek bekleme
-            
-            const startDate = `${currentDate} 09:00`;
-            const field172 = iframeDocument.getElementById('F_172');
-            if (field172) {
-                field172.value = startDate;
-                triggerEvent(field172, 'change');
-                triggerEvent(field172, 'input');
-            }
-            
-            const field133 = iframeDocument.getElementById('F_133');
-            const field140 = iframeDocument.getElementById('F_140');
-            if (field133) {
-                field133.value = '';
-                triggerEvent(field133, 'change');
-                triggerEvent(field133, 'input');
-            }
-            if (field140) {
-                field140.value = '';
-                triggerEvent(field140, 'change');
-                triggerEvent(field140, 'input');
-            }
-            
-            await delay(400); // Buton öncesi bekleme
-            
-            const additionalButtonLabel = prompt("Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):");
-            if (additionalButtonLabel) {
-                await triggerAdditionalButton(iframeDocument, additionalButtonLabel);
-            }
-            
+            const doc = findTargetIframe('ggbs.numune.numune.html');
+            if (!doc) throw new Error('Numune iframe\'i bulunamadı veya görünür değil');
+
+            await numuneGenelBilgiler(doc);
+
+            await selectDropdown(doc, 'CDYN_135', cdyn135, { byValue: true });
+            await selectDropdown(doc, 'CDYN_137', cdyn137, { byValue: true });
+            await selectDropdown(doc, 'CDYN_144', cdyn144, { byValue: true });
+
+            await fillField(doc, 'F_172', `${currentDate} 09:00`, { required: false });
+            await fillField(doc, 'F_133', '', { required: false });
+            await fillField(doc, 'F_140', '', { required: false });
+
+            const additionalButtonLabel = prompt('Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):');
+            if (additionalButtonLabel) await triggerAdditionalButton(doc, additionalButtonLabel);
         } catch (error) {
-            GM_log('Error in numuneKgAction: ' + error);
+            log('Numune işlemi hatası: ' + (error.message || error));
+            notify(`Numune işlemi: ${error.message || error}`, 'error');
         }
     };
 
-    const numuneAdetAction = async () => {
+    const numuneKgAction = () => numuneAction({ cdyn135: '1', cdyn137: '3', cdyn144: '3' });
+    const numuneAdetAction = () => numuneAction({ cdyn135: '25', cdyn137: '49', cdyn144: '49' });
+    const numuneLitreAction = () => numuneAction({ cdyn135: '2', cdyn137: '13', cdyn144: '13' });
+
+    const numuneLabGonderAction = async () => {
         try {
-            const iframeDocument = findTargetIframe('ggbs.numune.numune.html');
-            if (!iframeDocument) {
-                GM_log('Target iframe for Adet Numune Bilgileri not found or not visible');
+            const doc = findTargetIframe('ggbs.numune.numune.html');
+            if (!doc) {
+                notify('Numune sayfası bulunamadı!', 'error');
+                alert('Numune sayfası bulunamadı!');
                 return;
             }
-            
-            await numuneGenelBilgiler(iframeDocument);
-            
-            await selectDropdown(iframeDocument, 'CDYN_135', 25, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_137', 49, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_144', 49, { byValue: true, delayMs: 400 });
-            
-            await delay(300);
-            
-            const startDate = `${currentDate} 09:00`;
-            const field172 = iframeDocument.getElementById('F_172');
-            if (field172) {
-                field172.value = startDate;
-                triggerEvent(field172, 'change');
-                triggerEvent(field172, 'input');
-            }
-            
-            const field133 = iframeDocument.getElementById('F_133');
-            const field140 = iframeDocument.getElementById('F_140');
-            if (field133) {
-                field133.value = '';
-                triggerEvent(field133, 'change');
-                triggerEvent(field133, 'input');
-            }
-            if (field140) {
-                field140.value = '';
-                triggerEvent(field140, 'change');
-                triggerEvent(field140, 'input');
-            }
-            
-            await delay(400);
-            
-            const additionalButtonLabel = prompt("Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):");
-            if (additionalButtonLabel) {
-                await triggerAdditionalButton(iframeDocument, additionalButtonLabel);
-            }
-            
-        } catch (error) {
-            GM_log('Error in numuneAdetAction: ' + error);
-        }
-    };
 
-    const numuneLitreAction = async () => {
-        try {
-            const iframeDocument = findTargetIframe('ggbs.numune.numune.html');
-            if (!iframeDocument) {
-                GM_log('Target iframe for Litre Numune Bilgileri not found or not visible');
-                return;
-            }
-            
-            await numuneGenelBilgiler(iframeDocument);
-            
-            await selectDropdown(iframeDocument, 'CDYN_135', 2, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_137', 13, { byValue: true, delayMs: 400 });
-            await selectDropdown(iframeDocument, 'CDYN_144', 13, { byValue: true, delayMs: 400 });
-            
-            await delay(300);
-            
-            const startDate = `${currentDate} 09:00`;
-            const field172 = iframeDocument.getElementById('F_172');
-            if (field172) {
-                field172.value = startDate;
-                triggerEvent(field172, 'change');
-                triggerEvent(field172, 'input');
-            }
-            
-            const field133 = iframeDocument.getElementById('F_133');
-            const field140 = iframeDocument.getElementById('F_140');
-            if (field133) {
-                field133.value = '';
-                triggerEvent(field133, 'change');
-                triggerEvent(field133, 'input');
-            }
-            if (field140) {
-                field140.value = '';
-                triggerEvent(field140, 'change');
-                triggerEvent(field140, 'input');
-            }
-            
-            await delay(400);
-            
-            const additionalButtonLabel = prompt("Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):");
-            if (additionalButtonLabel) {
-                await triggerAdditionalButton(iframeDocument, additionalButtonLabel);
-            }
-            
-        } catch (error) {
-            GM_log('Error in numuneLitreAction: ' + error);
-        }
-    };
-
-    // ÖNEMLİ DEĞİŞİKLİK: numuneLabGonderAction fonksiyonu yeniden yazıldı
-    const numuneLabGonderAction = () => {
-        const iframeDocument = findTargetIframe('ggbs.numune.numune.html');
-        if (!iframeDocument) {
-            GM_log('Target iframe for Numune Bilgileri not found or not visible');
-            alert('Numune sayfası bulunamadı!');
-            return;
-        }
-
-        // RADIO245 tıkla
-        const radio245 = iframeDocument.getElementById('RADIO245');
-        if (radio245) {
-            radio245.click();
-            GM_log('RADIO245 ID\'li düğme tıklandı');
-        } else {
-            GM_log('RADIO245 bulunamadı');
-        }
-
-        // F_261 için yeni yaklaşım: Daha fazla event tetikleme ve bekleme
-        setTimeout(() => {
-            const field261 = iframeDocument.getElementById('F_261');
-            if (field261) {
-                // Alanı temizle ve focus ver
-                field261.value = '';
-                field261.focus();
-
-                // Değeri yaz
-                field261.value = currentDate;
-
-                // Tüm olası eventleri tetikle
-                triggerEvent(field261, 'keydown');
-                triggerEvent(field261, 'keypress');
-                triggerEvent(field261, 'input');
-                triggerEvent(field261, 'keyup');
-                triggerEvent(field261, 'change');
-
-                GM_log('F_261 alanına tarih yazıldı: ' + currentDate);
-
-                // Blur işlemi için gecikme
-                setTimeout(() => {
-                    triggerEvent(field261, 'blur');
-                    // Başka bir alana focus ver (sistem tarihi algılaması için)
-                    const field264 = iframeDocument.getElementById('F_264');
-                    if (field264) {
-                        field264.focus();
-                    }
-                    GM_log('F_261 blur olayı tetiklendi');
-
-                    // Ekstra güvenlik: Body'ye tıklama
-                    setTimeout(() => {
-                        iframeDocument.body.click();
-                        GM_log('F_261 için body\'ye tıklama simüle edildi');
-                    }, 300);
-                }, 500);
+            const radio245 = doc.getElementById('RADIO245');
+            if (radio245) {
+                clickElement(radio245);
+                log('RADIO245 tıklandı');
             } else {
-                GM_log('F_261 alanı bulunamadı');
+                log('RADIO245 bulunamadı');
             }
-        }, 500);
 
-        // F_264 doldur (evrak sayısı)
-        setTimeout(() => {
-            const evrakSayisi = prompt("Evrak sayısını giriniz:");
-            if (evrakSayisi !== null && evrakSayisi.trim() !== "") {
-                const field264 = iframeDocument.getElementById('F_264');
-                if (field264) {
-                    field264.value = evrakSayisi;
-                    field264.focus();
-                    triggerEvent(field264, 'keydown');
-                    triggerEvent(field264, 'keypress');
-                    triggerEvent(field264, 'input');
-                    triggerEvent(field264, 'keyup');
-                    triggerEvent(field264, 'change');
+            await fillField(doc, 'F_261', currentDate);
 
-                    setTimeout(() => {
-                        triggerEvent(field264, 'blur');
-                        GM_log('F_264 alanına evrak sayısı yazıldı: ' + evrakSayisi);
-                    }, 200);
-                } else {
-                    GM_log('F_264 alanı bulunamadı');
-                }
+            // Eski davranış: tarih alanından sonra odak başka alana geçsin.
+            const field264 = doc.getElementById('F_264');
+            if (field264) field264.focus();
+
+            const evrakSayisi = prompt('Evrak sayısını giriniz:');
+            if (evrakSayisi !== null && evrakSayisi.trim() !== '') {
+                await fillField(doc, 'F_264', evrakSayisi.trim());
+                log('F_264 alanına evrak sayısı yazıldı: ' + evrakSayisi);
             } else {
-                GM_log('Evrak sayısı girilmedi');
+                log('Evrak sayısı girilmedi');
             }
-        }, 1500);
 
-        // B_273 tıkla
-        setTimeout(() => {
-            const dropdown150 = iframeDocument.getElementById('CDYN_150');
+            const dropdown150 = doc.getElementById('CDYN_150');
             let labValue = 'Bilinmeyen Laboratuvar';
-            if (dropdown150 && dropdown150.selectedIndex >= 0) {
+            if (dropdown150 && dropdown150.selectedIndex >= 0 && dropdown150.options[dropdown150.selectedIndex]) {
                 labValue = dropdown150.options[dropdown150.selectedIndex].text;
             }
 
-            const confirmation = confirm(`Numunenin ${labValue}'ye gönderilecek, laboratuvarı kontrol ettiğinizden emin misiniz?`);
-            if (confirmation) {
-                const button273 = iframeDocument.getElementById('B_273');
-                if (button273) {
-                    // Daha fazla bekleme süresi
-                    setTimeout(() => {
-                        triggerEvent(button273, 'mousedown');
-                        triggerEvent(button273, 'mouseup');
-                        button273.click();
-                        GM_log('B_273 butonu tıklandı');
-
-                        // Üst elemente de tıklama
-                        const parentElement = button273.parentElement;
-                        if (parentElement) {
-                            parentElement.click();
-                            GM_log('B_273 üst elementine manuel tıklama simüle edildi');
-                        }
-                    }, 800);
-                } else {
-                    GM_log('B_273 butonu bulunamadı');
-                }
-            } else {
-                GM_log('Kullanıcı B_273 tıklamasını iptal etti');
+            if (!confirm(`Numunenin ${labValue}'ye gönderilecek, laboratuvarı kontrol ettiğinizden emin misiniz?`)) {
+                log('Kullanıcı B_273 tıklamasını iptal etti');
+                return;
             }
-        }, 2500);
-    };
 
-    const ekleButtonAction = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalat.html');
-        if (iframeDocument) {
-            clickButtonWithId(iframeDocument, 'B_309')
-                .catch(error => GM_log('Error performing actions for Ekle button: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
+            await waitForButtonClickable(doc, 'B_273');
+            const button273 = doc.getElementById('B_273');
+            clickElement(button273);
+            log('B_273 butonu tıklandı');
 
-    const denetimekleButtonAction = () => {
-        const iframeDocument = findTargetIframe('ggbs.denetim.denetleme.html');
-        if (iframeDocument) {
-            clickButtonWithId(iframeDocument, 'B_23')
-                .catch(error => GM_log('Error performing actions for denetimekle button: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
-
-    const denAcButtonAction = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
-        if (iframeDocument) {
-            clickButtonWithId(iframeDocument, 'B_189')
-                .catch(error => GM_log('Error performing actions for Den.Aç button: ' + error));
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
-
-    const buttondokumanonayla = () => {
-        const iframeDocument = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
-        if (iframeDocument) {
-            openArea(iframeDocument);
-            clickButtonWithId(iframeDocument, 'RADIO122') // Basit tıklama kullanılacak
-                .then(() => waitForElement(iframeDocument, 'CDYN_126'))
-                .then(() => selectDropdown(iframeDocument, 'CDYN_126', 2))
-                .then(() => {
-                    const field129 = iframeDocument.getElementById('F_129');
-                    if (field129) {
-                        field129.value = currentDate;
-                        triggerEvent(field129, 'change');
-                        triggerEvent(field129, 'input');
-                        GM_log('F_129 alanına tarih dolduruldu: ' + currentDate);
-                    } else {
-                        GM_log('F_129 alanı bulunamadı');
-                    }
-                    return waitForElement(iframeDocument, 'B_32');
-                })
-                .then(() => {
-                    return new Promise((resolve, reject) => {
-                        const confirmAction = confirm("ID numarası verilecek; emin misiniz?");
-                        if (confirmAction) resolve();
-                        else reject(new Error("İşlem kullanıcı tarafından iptal edildi."));
-                    });
-                })
-                .then(() => clickButtonWithId(iframeDocument, 'B_32'))
-                .catch(error => {
-                    if (error.message === "İşlem kullanıcı tarafından iptal edildi.") {
-                        GM_log('İşlem kullanıcı tarafından iptal edildi.');
-                    } else {
-                        GM_log('Error performing actions for buttondokumanonayla: ' + error);
-                    }
-                });
-        } else {
-            GM_log('Target iframe not found or not visible');
-        }
-    };
-
-    const numuneeklebuttonaction = () => {
-        const iframeDocument = findTargetIframe('ggbs.denetim.denetleme.html');
-        if (iframeDocument) {
-            const numunelerTab = iframeDocument.getElementById('TPTD3308');
-            if (numunelerTab) {
-                numunelerTab.click();
-                if (typeof C !== 'undefined' && C.showPageTABAREA) {
-                    C.showPageTABAREA(C_308, 2);
-                }
+            // Eski betikteki davranış korunuyor: üst elemente de tıklama.
+            const parentElement = button273.parentElement;
+            if (parentElement) {
+                parentElement.click();
+                log('B_273 üst elementine manuel tıklama simüle edildi');
             }
-            clickButtonWithId(iframeDocument, 'B_380')
-                .then((clicked) => {
-                    if (clicked) {
-                        GM_log('Clicked on B_380 button in Denetim iframe');
-                    }
-                })
-                .catch(error => GM_log('Error clicking B_380 button: ' + error));
-        } else {
-            GM_log('Target iframe for Denetim not found or not visible');
+        } catch (error) {
+            log('numuneLabGonderAction hatası: ' + (error.message || error));
+            notify(`Numune gönderilemedi: ${error.message || error}`, 'error');
         }
     };
 
-    // DEĞİŞTİRİLDİ: Kare butonlar artık metin bazlı seçim yapıyor
-    // Her buton için { label: "Buton Adı", searchText: "Aranacak Metin" } formatı
-    const createSquareButtons = (parentElement) => {
-        const buttonConfigs = [
-            { label: 'ANK', searchText: 'ANKARA' },
-            { label: 'BAL', searchText: 'BAL' },
-            { label: 'INT', searchText: 'İNTER' },
-            { label: 'İST', searchText: 'İSTANBUL GIDA' },
-            { label: 'İZM', searchText: 'İZMİR' },
-            { label: 'İL', searchText: 'MERSİN GIDA' },
-            { label: 'STA', searchText: 'Mersin Veltia' },
-            { label: 'MGA', searchText: 'MGA' },
-            { label: 'MRL', searchText: 'MRL' },
-            { label: 'MSM', searchText: 'MSM' },
-            { label: 'PMG', searchText: 'PMG' },
-            { label: 'SİA', searchText: 'SİA' },
-            { label: 'SİM', searchText: 'SİMPLİQA' },
-            { label: 'SOU', searchText: 'SOUTHERN' }
-        ];
+    /* =====================================================================
+     * 10. Ortak buton tıklama
+     * =================================================================== */
 
-        const buttonContainer = document.createElement('div');
-        buttonContainer.className = 'square-button-container';
-        buttonContainer.style.display = 'grid';
-        buttonContainer.style.gridTemplateColumns = 'repeat(3, 1fr)';
+    async function clickButtonInIframe(urlPart, buttonId, label) {
+        try {
+            const doc = findTargetIframe(urlPart);
+            if (!doc) throw new Error(`${label} iframe'i bulunamadı veya görünür değil`);
+            await waitForButtonClickable(doc, buttonId);
+            clickButtonWithId(doc, buttonId);
+        } catch (error) {
+            log(`${label} hatası: ` + (error.message || error));
+            notify(`${label}: ${error.message || error}`, 'error');
+        }
+    }
 
-        buttonConfigs.forEach((config) => {
-            const button = document.createElement('button');
-            button.innerText = config.label;
-            button.title = config.searchText; // Tooltip olarak aranacak metni göster
-            button.addEventListener('click', () => {
-                const iframeDocument = findTargetIframe('ggbs.numune.numune.html');
-                if (iframeDocument) {
-                    selectLabByText(iframeDocument, 'CDYN_150', config.searchText)
-                        .then(() => {
-                            GM_log(`Laboratuvar '${config.searchText}' kare buton '${config.label}' ile seçildi`);
-                        })
-                        .catch(error => {
-                            GM_log(`Laboratuvar seçiminde hata: ${error}`);
-                            alert(`Laboratuvar metni '${config.searchText}' bulunamadı.`);
-                        });
-                } else {
-                    GM_log('Target iframe for Numune Bilgileri not found or not visible');
-                }
-            });
-            buttonContainer.appendChild(button);
-        });
-        parentElement.appendChild(buttonContainer);
-    };
+    /* =====================================================================
+     * 11. Kenar çubuğu
+     * =================================================================== */
 
     const addFloatingSidebar = () => {
+        if (document.getElementById('floatingSidebar')) return;
+
         const sidebar = document.createElement('div');
         sidebar.id = 'floatingSidebar';
 
@@ -1275,6 +1121,7 @@
         dateInput.type = 'text';
         dateInput.id = 'sidebarDate';
         dateInput.value = currentDate;
+        dateInput.title = 'İşlemlerde kullanılacak tarih (gg.aa.yyyy)';
         dateInput.style.width = '100%';
         dateInput.style.padding = '2px';
         dateInput.style.fontSize = '12px';
@@ -1283,7 +1130,7 @@
 
         dateInput.addEventListener('input', (e) => {
             currentDate = e.target.value;
-            GM_log('Tarih güncellendi: ' + currentDate);
+            log('Tarih güncellendi: ' + currentDate);
         });
 
         dateContainer.appendChild(dateInput);
@@ -1291,40 +1138,38 @@
 
         const toggleButton = document.createElement('button');
         toggleButton.id = 'toggleSidebar';
-        toggleButton.innerHTML = '<i class="fas fa-bars"></i>';
-        toggleButton.onclick = function() {
+        toggleButton.textContent = '☰';
+        toggleButton.title = 'Kenar çubuğunu göster/gizle';
+        toggleButton.onclick = function () {
             const sidebarElement = document.getElementById('floatingSidebar');
             sidebarElement.style.display = sidebarElement.style.display === 'none' ? 'block' : 'none';
         };
 
         const groupedIframeActions = [
             {
-                groupName: "İthalat İşlemleri",
+                groupName: 'İthalat İşlemleri',
                 buttons: [
-                    {
-                        text: 'İthalat Aç',
-                        action: findAndClickIthalat,
-                    },
+                    { text: 'İthalat Aç', action: findAndClickIthalat },
                     {
                         text: 'Ek2 ve Gıda San.',
                         action: button1Action,
                         additionalButtons: [
-                            { text: 'Ony', action: onyButtonAction },
-                            { text: 'Ekle', action: ekleButtonAction }
+                            { text: 'Ony', action: onyButtonAction, shared: true },
+                            { text: 'Ekle', action: ekleButtonAction, shared: true }
                         ]
                     },
                     {
                         text: 'Ek2 ve Piy. Arz.',
                         action: button2Action,
                         additionalButtons: [
-                            { text: 'Ony', action: onyButtonAction },
-                            { text: 'Ekle', action: ekleButtonAction }
+                            { text: 'Ony', action: onyButtonAction, shared: true },
+                            { text: 'Ekle', action: ekleButtonAction, shared: true }
                         ]
                     }
                 ]
             },
             {
-                groupName: "Onay İşlemleri",
+                groupName: 'Onay İşlemleri',
                 buttons: [
                     {
                         text: 'Miktar ve Gümrük seç',
@@ -1341,7 +1186,7 @@
                 ]
             },
             {
-                groupName: "Denetim İşlemleri",
+                groupName: 'Denetim İşlemleri',
                 buttons: [
                     {
                         text: 'Dntm. İşlemleri',
@@ -1354,7 +1199,7 @@
                 ]
             },
             {
-                groupName: "Numune İşlemleri",
+                groupName: 'Numune İşlemleri',
                 buttons: [
                     { text: 'Numune-KG', action: numuneKgAction },
                     { text: 'Numune-Adet', action: numuneAdetAction },
@@ -1377,6 +1222,9 @@
             groupTitle.innerText = group.groupName;
             groupDiv.appendChild(groupTitle);
 
+            // shared: true olan ek butonlar grupta yalnızca bir kez gösterilir.
+            const renderedSharedExtras = new Set();
+
             group.buttons.forEach(buttonInfo => {
                 const buttonContainer = document.createElement('div');
                 buttonContainer.className = 'button-container';
@@ -1392,6 +1240,11 @@
 
                 if (buttonInfo.additionalButtons) {
                     buttonInfo.additionalButtons.forEach(additionalButton => {
+                        if (additionalButton.shared) {
+                            const sharedKey = `${additionalButton.text}|${additionalButton.class || ''}`;
+                            if (renderedSharedExtras.has(sharedKey)) return;
+                            renderedSharedExtras.add(sharedKey);
+                        }
                         const addButton = document.createElement('button');
                         addButton.innerText = additionalButton.text;
                         addButton.addEventListener('click', additionalButton.action);
@@ -1412,36 +1265,18 @@
                 groupDiv.appendChild(buttonContainer);
             });
 
-            if (group.groupName === "Numune İşlemleri") {
-                createSquareButtons(groupDiv);
-            }
-
             sidebar.appendChild(groupDiv);
         });
-
-        GM_addStyle(`
-            .confirm-custom {
-                font-size: 18px !important;
-                color: red !important;
-            }
-        `);
 
         document.body.appendChild(toggleButton);
         document.body.appendChild(sidebar);
     };
 
-    function triggerEvent(element, eventName) {
-        if ("createEvent" in document) {
-            var evt = document.createEvent("HTMLEvents");
-            evt.initEvent(eventName, false, true);
-            element.dispatchEvent(evt);
-        } else {
-            element.fireEvent("on" + eventName);
-        }
-    }
+    /* =====================================================================
+     * 12. Stiller
+     * =================================================================== */
 
-    GM_addStyle(`
-        @import url('https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css');
+    addStyle(`
         #floatingSidebar {
             position: fixed;
             top: 40px;
@@ -1523,28 +1358,48 @@
             min-width: 28px;
             min-height: 20px;
         }
-        #floatingSidebar .square-button-container {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 2px;
-            margin-top: 3px;
-            font-size: 12px;
-        }
-        #floatingSidebar .square-button-container button {
-            padding: 2px;
-            font-size: 9px;
-            width: 100%;
-            height: 20px;
-            min-height: unset;
-            font-size: 12px;
-        }
         #floatingSidebar .onayla-button {
             background-color: #ff4444 !important;
         }
+        #ggbsToastContainer {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            z-index: 10002;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            max-width: 320px;
+            pointer-events: none;
+        }
+        .ggbs-toast {
+            padding: 10px 14px;
+            border-radius: 8px;
+            color: #fff;
+            font-family: system-ui, -apple-system, sans-serif;
+            font-size: 12px;
+            font-weight: 500;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+            pointer-events: auto;
+            word-break: break-word;
+            animation: ggbsToastIn 0.25s ease;
+        }
+        .ggbs-toast--info { background-color: #17a2b8; }
+        .ggbs-toast--success { background-color: #28a745; }
+        .ggbs-toast--warning { background-color: #ffc107; color: #333; }
+        .ggbs-toast--error { background-color: #dc3545; }
+        @keyframes ggbsToastIn {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
     `);
 
+    /* =====================================================================
+     * 13. Başlatma
+     * =================================================================== */
+
     if (document.readyState === 'loading') {
-        window.addEventListener('load', addFloatingSidebar);
+        window.addEventListener('load', addFloatingSidebar, { once: true });
     } else {
         addFloatingSidebar();
     }
