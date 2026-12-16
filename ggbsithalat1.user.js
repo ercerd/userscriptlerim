@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.44
+// @version      1.46
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -91,6 +91,15 @@
             log(message);
         }
     };
+
+    // Kullanıcı iptallerini gerçek hatalardan ayırmak için işaretli hata.
+    const cancelError = (message = 'İşlem kullanıcı tarafından iptal edildi') => {
+        const error = new Error(message);
+        error.cancelled = true;
+        return error;
+    };
+
+    const isCancelled = (error) => !!(error && error.cancelled);
 
     /* =====================================================================
      * 2. Genel yardımcılar: bekleme, görünürlük, olay, değer yazma
@@ -778,12 +787,11 @@
 
         if (!userInput) {
             log('Kullanıcı metin girmedi veya iptal etti.');
-            throw new Error('Metin girilmedi');
+            throw cancelError('Metin girilmedi');
         }
         if (!onbildirimRegex.test(userInput.trim())) {
             log('Girilen metin önbildirim formatında değil: ' + userInput);
-            alert('Hatalı format! Lütfen doğru formatta bir önbildirim numarası girin (örn. 20-110236-300).');
-            throw new Error('Hatalı önbildirim formatı');
+            throw new Error('Önbildirim numarası formatı hatalı (örn. 20-110236-300)');
         }
 
         // persistMs: hızlı yazıp gönderilirse sayfanın sonradan değeri sıfırlaması engellenir.
@@ -843,6 +851,10 @@
             const targetIframeDoc = await waitForIframe('ggbs.ithalat.ithalat.html');
             await proceedWithIthalatIframe(targetIframeDoc);
         } catch (error) {
+            if (isCancelled(error)) {
+                log('İthalat açma işlemi kullanıcı tarafından iptal edildi.');
+                return;
+            }
             log('findAndClickIthalat hatası: ' + (error.message || error));
             notify(`İthalat açılamadı: ${error.message || error}`, 'error');
         }
@@ -870,13 +882,23 @@
     const button1Action = () => ithalatFormDoldur(1);
     const button2Action = () => ithalatFormDoldur(3);
 
-    const onyButtonAction = () => {
-        const result = findB9ButtonInIframes(document);
-        if (!result) {
-            log('B_9 butonu hiçbir iframe içinde bulunamadı');
-            return;
+    const onyButtonAction = async () => {
+        try {
+            const result = await waitFor(() => findB9ButtonInIframes(document), {
+                root: document.documentElement,
+                timeout: TIMEOUTS.normal,
+                label: 'B_9 butonu'
+            });
+
+            await waitForButtonClickable(result.document, 'B_9');
+
+            if (!clickButtonWithId(result.document, 'B_9')) {
+                throw new Error('B_9 butonu tıklanamadı (devre dışı veya görünmez)');
+            }
+        } catch (error) {
+            log('Ony butonu hatası: ' + (error.message || error));
+            notify(`Ony: ${error.message || error}`, 'error');
         }
-        clickButtonWithId(result.document, 'B_9');
     };
 
     const ekleButtonAction = () => clickButtonInIframe('ggbs.ithalat.ithalat.html', 'B_309', 'İthalat ekle');
@@ -968,9 +990,10 @@
             const doc = findTargetIframe('ggbs.denetim.denetleme.html');
             if (!doc) throw new Error('Denetim iframe\'i bulunamadı veya görünür değil');
 
-            const inputValue = prompt('Lütfen Önbildirim Numarasını Girin:');
-            if (inputValue === null || inputValue.trim() === '') {
-                alert('Geçerli bir değer girilmedi. İşlem iptal edildi.');
+            const inputValue = await showCustomPrompt('Lütfen Önbildirim Numarasını Girin:');
+            if (inputValue === null) return;
+            if (inputValue.trim() === '') {
+                notify('Geçerli bir değer girilmedi. İşlem iptal edildi.', 'warning');
                 return;
             }
 
@@ -1026,16 +1049,13 @@
     const numuneGenelBilgiler = async (doc) => {
         if (!doc) throw new Error('Numune iframe\'i bulunamadı');
 
-        const combinedInput = prompt('Lütfen mühür numarasını, firma adının ilk üç harfini ve numunenin alındığı bölümü aralarında virgül olacak şekilde girin (örn. 33-25-00001, ABC, A Antrepo):');
-        if (combinedInput === null || combinedInput.trim() === '') {
-            alert('Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.');
-            throw new Error('Girdi iptal edildi');
-        }
+        const combinedInput = await showCustomPrompt('Lütfen mühür numarasını, firma adının ilk üç harfini ve numunenin alındığı bölümü aralarında virgül olacak şekilde girin (örn. 33-25-00001, ABC, A Antrepo):');
+        if (combinedInput === null) throw cancelError();
 
         const [muhurNo, firmaIlkUcHarf, numuneBolum] = combinedInput.split(',').map(item => item.trim());
         if (!muhurNo || !firmaIlkUcHarf || !numuneBolum) {
-            alert('Geçerli bir mühür numarası, firma adı ve bölüm girilmedi. İşlem iptal edildi.');
-            throw new Error('Geçersiz girdi');
+            notify('Mühür numarası, firma adı ve bölüm virgülle ayrılmış şekilde girilmeli.', 'warning');
+            throw cancelError('Geçersiz girdi');
         }
 
         await fillField(doc, 'F_58', muhurNo);
@@ -1066,8 +1086,7 @@
             log(`Laboratuvar '${searchText}' başarıyla seçildi`);
         } catch (error) {
             log(`Laboratuvar seçiminde hata: ${error.message || error}`);
-            notify(`Laboratuvar '${searchText}' bulunamadı`, 'warning');
-            alert(`Laboratuvar metni '${searchText}' bulunamadı. Lütfen geçerli bir metin girin.`);
+            notify(`Laboratuvar '${searchText}' bulunamadı. Geçerli bir metin girin.`, 'warning');
         }
     };
 
@@ -1086,9 +1105,15 @@
             await fillField(doc, 'F_133', '', { required: false });
             await fillField(doc, 'F_140', '', { required: false });
 
-            const additionalButtonLabel = prompt('Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):');
-            if (additionalButtonLabel) await triggerAdditionalButton(doc, additionalButtonLabel);
+            const additionalButtonLabel = await showCustomPrompt('Lütfen laboratuvar adını veya başlangıç harflerini girin (örn. ANKARA, İSTANBUL, İNTERNEK):');
+            if (additionalButtonLabel && additionalButtonLabel.trim()) {
+                await triggerAdditionalButton(doc, additionalButtonLabel.trim());
+            }
         } catch (error) {
+            if (isCancelled(error)) {
+                log('Numune işlemi kullanıcı tarafından iptal edildi.');
+                return;
+            }
             log('Numune işlemi hatası: ' + (error.message || error));
             notify(`Numune işlemi: ${error.message || error}`, 'error');
         }
@@ -1103,7 +1128,6 @@
             const doc = findTargetIframe('ggbs.numune.numune.html');
             if (!doc) {
                 notify('Numune sayfası bulunamadı!', 'error');
-                alert('Numune sayfası bulunamadı!');
                 return;
             }
 
@@ -1121,7 +1145,7 @@
             const field264 = doc.getElementById('F_264');
             if (field264) field264.focus();
 
-            const evrakSayisi = prompt('Evrak sayısını giriniz:');
+            const evrakSayisi = await showCustomPrompt('Evrak sayısını giriniz:');
             if (evrakSayisi !== null && evrakSayisi.trim() !== '') {
                 await fillField(doc, 'F_264', evrakSayisi.trim());
                 log('F_264 alanına evrak sayısı yazıldı: ' + evrakSayisi);
