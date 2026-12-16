@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.43
+// @version      1.44
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -1179,7 +1179,7 @@
 
     /**
      * Yan yana iki satır buton: ana butonlar solda aynı genişlikte alt alta,
-     * ek butonlar sağda iki satırı dikeyde ortalayan tek sütun.
+     * ek butonlar sağda iki satırı dikeyde ortalayan yatay sıra.
      */
     const renderPairedActions = (parentElement, mainButtons, extraButtons) => {
         const wrapper = document.createElement('div');
@@ -1249,7 +1249,7 @@
         const groupedIframeActions = [
             {
                 groupName: 'İthalat İşlemleri',
-                // Ek2 satırlarının sağında, iki satırı ortalayan tek Ony/Ekle sütunu.
+                // Ek2 satırlarının sağında, iki satırı ortalayan yatay Ony/Ekle sırası.
                 sharedExtras: [
                     { text: 'Ony', action: onyButtonAction },
                     { text: 'Ekle', action: ekleButtonAction }
@@ -1463,7 +1463,7 @@
             margin-bottom: 1px;
         }
         #floatingSidebar .paired-main {
-            flex: 1 1 auto;
+            flex: 1 1 0;
             display: flex;
             flex-direction: column;
             gap: 1px;
@@ -1476,14 +1476,15 @@
         #floatingSidebar .paired-extras {
             flex: 0 0 auto;
             display: flex;
-            flex-direction: column;
+            flex-direction: row;
+            align-items: center;
             justify-content: center;
             gap: 1px;
         }
         #floatingSidebar .paired-extras button {
-            min-width: 34px;
-            padding: 1px 3px;
-            font-size: 12px;
+            min-width: 30px;
+            padding: 1px 2px;
+            font-size: 11px;
             min-height: 20px;
             margin-bottom: 0;
         }
