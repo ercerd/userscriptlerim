@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.46
+// @version      1.47
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -184,6 +184,26 @@
         quietTimer = setTimeout(finish, quietMs);
     });
 
+    // Belirli bir süre içinde DOM değişti mi? (işlem gerçekten ilerledi mi kontrolü)
+    const waitForDomActivity = (doc, timeout = 3000) => new Promise(resolve => {
+        const target = doc && (doc.body || doc.documentElement);
+        if (!target || typeof MutationObserver === 'undefined') {
+            resolve(false);
+            return;
+        }
+        let done = false;
+        const finish = (value) => {
+            if (done) return;
+            done = true;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const observer = new MutationObserver(() => finish(true));
+        observer.observe(target, { childList: true, subtree: true, attributes: true });
+        const timer = setTimeout(() => finish(false), timeout);
+    });
+
     const isElementVisible = (element) => {
         if (!element) return false;
         const doc = element.ownerDocument || document;
@@ -305,6 +325,17 @@
         check();
     });
 
+    const isValidDateString = (value) => /^\d{2}\.\d{2}\.\d{4}$/.test(String(value).trim());
+
+    // Kenar çubuğundaki tarih elle değiştirilebiliyor; bozuksa işleme hiç başlama.
+    const requireCurrentDate = () => {
+        const value = String(currentDate).trim();
+        if (!isValidDateString(value)) {
+            throw new Error(`Tarih geçersiz: '${currentDate}'. Kenar çubuğundaki tarihi gg.aa.yyyy olarak düzeltin.`);
+        }
+        return value;
+    };
+
     /**
      * Alanı doldurur ve uygulamanın değeri kabul edip etmediğini doğrular.
      * Eski uygulamalar bazen değeri olaylar eksik geldiği için sıfırlar; bu
@@ -383,6 +414,26 @@
         }
 
         throw new Error(`#${fieldId} alanına değer yazılamadı (uygulama değeri boş kabul ediyor)`);
+    };
+
+    // Alan boşaldıysa (uygulama sıfırladıysa) tekrar doldur; gönderme öncesi son kontrol için.
+    const ensureFieldValue = async (doc, fieldId, value, options = {}) => {
+        const field = doc.getElementById(fieldId);
+        if (field && !field.disabled && String(field.value).trim() !== '') return field;
+        log(`#${fieldId} boşalmış, tekrar dolduruluyor...`);
+        return fillField(doc, fieldId, value, { persistMs: 800, ...options });
+    };
+
+    // Sorunlu alanlarda uzaktan teşhis için özellikleri logla.
+    const logFieldDiagnostics = (doc, fieldIds) => {
+        fieldIds.forEach(fieldId => {
+            const field = doc.getElementById(fieldId);
+            if (!field) {
+                log(`#${fieldId}: alan yok`);
+                return;
+            }
+            log(`#${fieldId}: value='${field.value}' type=${field.type} disabled=${field.disabled} readonly=${field.readOnly} maxlength=${field.maxLength} onchange=${(field.getAttribute('onchange') || '').slice(0, 120)}`);
+        });
     };
 
     const waitForElement = (doc, elementId, { timeout = TIMEOUTS.normal } = {}) => waitFor(
@@ -644,9 +695,25 @@
     };
 
     const copyFieldValue = async (doc, sourceFieldId, targetFieldId, options = {}) => {
-        const sourceField = doc.getElementById(sourceFieldId);
-        if (!sourceField) throw new Error(`#${sourceFieldId} kaynak alanı bulunamadı`);
-        return fillField(doc, targetFieldId, sourceField.value, options);
+        // Kaynak alan ajax ile geç dolabilir; boşken kopyalamak hedefi boşaltır.
+        const sourceField = await waitFor(() => {
+            const element = doc.getElementById(sourceFieldId);
+            return element && String(element.value).trim() !== '' ? element : null;
+        }, {
+            root: doc.body || doc.documentElement,
+            timeout: options.timeout || TIMEOUTS.normal,
+            label: `#${sourceFieldId} kaynak alanı (dolu)`
+        });
+
+        const sourceValue = String(sourceField.value);
+        await fillField(doc, targetFieldId, sourceValue, { persistMs: 800, ...options });
+
+        const target = doc.getElementById(targetFieldId);
+        if (!target || String(target.value).trim() !== sourceValue.trim()) {
+            throw new Error(`#${targetFieldId} alanına değer kopyalanamadı (kaynak: '${sourceValue}', hedef: '${target ? target.value : 'yok'}')`);
+        }
+        log(`#${sourceFieldId} → #${targetFieldId} kopyalandı: ${sourceValue}`);
+        return target;
     };
 
     const openArea = async (doc, timeout = TIMEOUTS.short) => {
@@ -866,10 +933,11 @@
             const doc = findTargetIframe('ggbs.ithalat.ithalat.html');
             if (!doc) throw new Error('İthalat iframe\'i bulunamadı veya görünür değil');
 
+            const date = requireCurrentDate();
             await selectDropdown(doc, 'CDYN_115', 3);
             await selectDropdown(doc, 'CDYN_125', cdyn125Index);
-            await fillField(doc, 'F_75', currentDate);
-            await fillField(doc, 'F_58', `${currentDate} 09:00`);
+            await fillField(doc, 'F_75', date);
+            await fillField(doc, 'F_58', `${date} 09:00`);
 
             await waitForButtonClickable(doc, 'B_35');
             clickButtonWithId(doc, 'B_35');
@@ -914,10 +982,21 @@
 
             await openArea(doc);
             await selectDropdown(doc, 'CDYN_92', 1);
+            // F_57 ajax ile geç gelebilir; copyFieldValue dolu olana kadar bekler.
             await copyFieldValue(doc, 'F_57', 'F_81');
 
             await waitForButtonClickable(doc, 'B_26');
             clickButtonWithId(doc, 'B_26');
+
+            // Butona basıldıktan sonra sayfa gerçekten ilerledi mi?
+            const activity = await waitForDomActivity(doc, 4000);
+            const currentDoc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            const navigated = currentDoc && currentDoc !== doc;
+            if (activity || navigated) {
+                log(`B_26 sonrası sayfa ilerledi${navigated ? ' (yeniden yüklendi)' : ''}`);
+            } else {
+                notify('B_26 tıklandı ama sayfada bir değişiklik algılanmadı; akışı elle kontrol edin.', 'warning');
+            }
         } catch (error) {
             log('button3Action hatası: ' + (error.message || error));
             notify(`Onay işlemi: ${error.message || error}`, 'error');
@@ -929,6 +1008,7 @@
             const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
             if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
 
+            const date = requireCurrentDate();
             await openArea(doc);
 
             await waitForButtonClickable(doc, 'RADIO122');
@@ -936,7 +1016,7 @@
 
             await waitForOptions(doc, 'CDYN_126', 2);
             await selectDropdown(doc, 'CDYN_126', 1);
-            await fillField(doc, 'F_129', currentDate);
+            await fillField(doc, 'F_129', date);
 
             await waitForButtonClickable(doc, 'RADIO147');
             clickButtonWithId(doc, 'RADIO147');
@@ -945,7 +1025,7 @@
             clickButtonWithId(doc, 'RADIO174');
 
             await waitForDomSettled(doc);
-            await fillField(doc, 'F_150', currentDate);
+            await fillField(doc, 'F_150', date);
         } catch (error) {
             log('button4Action hatası: ' + (error.message || error));
             notify(`Analiz işlemi: ${error.message || error}`, 'error');
@@ -957,6 +1037,7 @@
             const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
             if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
 
+            const date = requireCurrentDate();
             await openArea(doc);
 
             await waitForButtonClickable(doc, 'RADIO122');
@@ -964,7 +1045,7 @@
 
             await waitForOptions(doc, 'CDYN_126', 2);
             await selectDropdown(doc, 'CDYN_126', 2);
-            await fillField(doc, 'F_129', currentDate);
+            await fillField(doc, 'F_129', date);
 
             await waitForElement(doc, 'B_32');
 
@@ -997,8 +1078,9 @@
                 return;
             }
 
-            const startDate = `${currentDate} 09:00`;
-            const endDate = `${currentDate} 18:00`;
+            const date = requireCurrentDate();
+            const startDate = `${date} 09:00`;
+            const endDate = `${date} 18:00`;
 
             await selectDropdown(doc, 'CDYN_274', 2);
             await fillField(doc, 'F_57', '');
@@ -1095,13 +1177,14 @@
             const doc = findTargetIframe('ggbs.numune.numune.html');
             if (!doc) throw new Error('Numune iframe\'i bulunamadı veya görünür değil');
 
+            const date = requireCurrentDate();
             await numuneGenelBilgiler(doc);
 
             await selectDropdown(doc, 'CDYN_135', cdyn135, { byValue: true });
             await selectDropdown(doc, 'CDYN_137', cdyn137, { byValue: true });
             await selectDropdown(doc, 'CDYN_144', cdyn144, { byValue: true });
 
-            await fillField(doc, 'F_172', `${currentDate} 09:00`, { required: false });
+            await fillField(doc, 'F_172', `${date} 09:00`, { required: false });
             await fillField(doc, 'F_133', '', { required: false });
             await fillField(doc, 'F_140', '', { required: false });
 
@@ -1131,24 +1214,30 @@
                 return;
             }
 
+            const date = requireCurrentDate();
+
             const radio245 = doc.getElementById('RADIO245');
             if (radio245) {
                 clickElement(radio245);
                 log('RADIO245 tıklandı');
+                // Radio sonrası form yeniden çizilebilir; alanı erken doldurma.
+                await waitForDomSettled(doc, { quietMs: 250, timeout: 5000 });
             } else {
                 log('RADIO245 bulunamadı');
             }
 
-            await fillField(doc, 'F_261', currentDate, { persistMs: 1000 });
+            await fillField(doc, 'F_261', date, { persistMs: 1500 });
 
             // Eski davranış: tarih alanından sonra odak başka alana geçsin.
             const field264 = doc.getElementById('F_264');
             if (field264) field264.focus();
 
             const evrakSayisi = await showCustomPrompt('Evrak sayısını giriniz:');
+            let evrakValue = '';
             if (evrakSayisi !== null && evrakSayisi.trim() !== '') {
-                await fillField(doc, 'F_264', evrakSayisi.trim());
-                log('F_264 alanına evrak sayısı yazıldı: ' + evrakSayisi);
+                evrakValue = evrakSayisi.trim();
+                await fillField(doc, 'F_264', evrakValue, { persistMs: 800 });
+                log('F_264 alanına evrak sayısı yazıldı: ' + evrakValue);
             } else {
                 log('Evrak sayısı girilmedi');
             }
@@ -1163,6 +1252,11 @@
                 log('Kullanıcı B_273 tıklamasını iptal etti');
                 return;
             }
+
+            // Onay süresince sayfa alanları sıfırlamış olabilir; gönderme öncesi doğrula.
+            await ensureFieldValue(doc, 'F_261', date);
+            if (evrakValue) await ensureFieldValue(doc, 'F_264', evrakValue);
+            logFieldDiagnostics(doc, ['F_261', 'F_264']);
 
             await waitForButtonClickable(doc, 'B_273');
             const button273 = doc.getElementById('B_273');
