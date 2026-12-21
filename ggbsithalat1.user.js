@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GGBS AnaMenu Sidebar (Modern Paste Test)
 // @namespace    http://tampermonkey.net/
-// @version      1.47
+// @version      1.48
 // @description  Eski GGBS arayüzü için kenar çubuğu: ithalat, onay, denetim ve numune işlemlerinde hızlı butonlar. Sabit beklemeler yerine koşul tabanlı bekleme ve uygulamanın alanları boş görmesini engelleyen olay dizisi kullanır.
 // @author       Your Name
 // @match        http://172.20.20.103/cis/servlet/StartCISPage?PAGEURL=/FSIS/ggbs.giris.html&POPUPTITLE=AnaMenu
@@ -337,6 +337,27 @@
     };
 
     /**
+     * Select üzerindeki seçimin kısa süre sonra hâlâ korunup korunmadığını izler.
+     * Eski uygulama change handler'ında seçimi sıfırlayabiliyor.
+     */
+    const waitForSelectionToPersist = (doc, dropdownId, index, durationMs) => new Promise(resolve => {
+        const startedAt = Date.now();
+        const check = () => {
+            const select = doc.getElementById(dropdownId);
+            if (!select || select.selectedIndex !== index) {
+                resolve(false);
+                return;
+            }
+            if (Date.now() - startedAt >= durationMs) {
+                resolve(true);
+                return;
+            }
+            setTimeout(check, 200);
+        };
+        check();
+    });
+
+    /**
      * Alanı doldurur ve uygulamanın değeri kabul edip etmediğini doğrular.
      * Eski uygulamalar bazen değeri olaylar eksik geldiği için sıfırlar; bu
      * durumda sırasıyla toplu yazma, karakter karakter yazma, sadece
@@ -607,11 +628,26 @@
             .trim();
     };
 
+    const logSelectOptions = (doc, dropdownId) => {
+        const select = doc.getElementById(dropdownId);
+        if (!select || !select.options) {
+            log(`#${dropdownId} seçenekleri okunamadı`);
+            return;
+        }
+        const items = [];
+        for (let i = 0; i < select.options.length; i++) {
+            items.push(`[${i}] ${select.options[i].value}=${select.options[i].text}`);
+        }
+        log(`#${dropdownId} seçenekleri (${select.options.length}): ${items.join(' | ')}`);
+    };
+
     const selectDropdown = async (doc, dropdownId, valueOrIndex, {
         byValue = false,
         minOptions = 1,
         timeout = TIMEOUTS.normal,
-        settle = true
+        settle = true,
+        persistMs = 0,
+        retries = 2
     } = {}) => {
         const dropdown = await waitForOptions(doc, dropdownId, minOptions, { timeout });
 
@@ -632,19 +668,49 @@
             throw new Error(`#${dropdownId} için geçersiz seçenek sırası: ${index} (${dropdown.options.length} seçenek var)`);
         }
 
-        // Uygulama select elementini yeniden oluşturmuş olabilir; güncel referansı kullan.
-        const select = doc.getElementById(dropdownId) || dropdown;
-        select.selectedIndex = index;
-        if (select.selectedIndex !== index) {
-            throw new Error(`#${dropdownId} alanında ${index}. seçenek seçilemedi`);
-        }
+        for (let attempt = 0; attempt <= retries; attempt++) {
+            // Uygulama select elementini yeniden oluşturmuş olabilir; güncel referansı kullan.
+            const select = doc.getElementById(dropdownId) || dropdown;
+            select.selectedIndex = index;
+            if (select.selectedIndex !== index) {
+                throw new Error(`#${dropdownId} alanında ${index}. seçenek seçilemedi`);
+            }
 
-        const selectedText = select.options[index] ? select.options[index].text : String(index);
-        fire(select, 'change');
-        fire(select, 'input');
-        if (settle) await waitForDomSettled(doc);
-        log(`#${dropdownId} alanında '${selectedText}' seçildi`);
-        return select.options[index] || null;
+            const selectedText = select.options[index] ? select.options[index].text : String(index);
+            fire(select, 'change');
+            fire(select, 'input');
+            if (attempt > 0) fire(select, 'blur');
+            if (settle) await waitForDomSettled(doc);
+
+            if (persistMs <= 0 || await waitForSelectionToPersist(doc, dropdownId, index, persistMs)) {
+                log(`#${dropdownId} alanında '${selectedText}' seçildi`);
+                return select.options[index] || null;
+            }
+            log(`#${dropdownId} seçimi kalıcı olmadı (deneme ${attempt + 1}/${retries + 1}), tekrar deneniyor...`);
+        }
+        throw new Error(`#${dropdownId} seçimi uygulama tarafından korunmadı`);
+    };
+
+    // Seçim uygulama tarafından sıfırlanıyor mu? Iframe yenilenmiş olabileceği için her turda güncel dokümanı al.
+    const ensureDropdownSelection = async (urlPart, startDoc, dropdownId, index, { attempts = 3 } = {}) => {
+        let doc = startDoc;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+            doc = findTargetIframe(urlPart) || doc;
+            await waitForOptions(doc, dropdownId, 2);
+            logSelectOptions(doc, dropdownId);
+
+            try {
+                await selectDropdown(doc, dropdownId, index, { persistMs: 1000 });
+            } catch (error) {
+                log(`#${dropdownId} seçimi tutmadı: ${error.message || error}`);
+            }
+
+            const currentDoc = findTargetIframe(urlPart) || doc;
+            const select = currentDoc.getElementById(dropdownId);
+            if (currentDoc === doc && select && select.selectedIndex === index) return currentDoc;
+            doc = currentDoc;
+        }
+        throw new Error(`#${dropdownId} seçimi uygulamada kalıcı olmadı; lütfen elle seçin`);
     };
 
     const selectLabByText = async (doc, dropdownId, searchText, { timeout = TIMEOUTS.normal } = {}) => {
@@ -1005,7 +1071,8 @@
 
     const button4Action = async () => {
         try {
-            const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            const url = 'ggbs.ithalat.ithalatOnay.html';
+            let doc = findTargetIframe(url);
             if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
 
             const date = requireCurrentDate();
@@ -1014,16 +1081,19 @@
             await waitForButtonClickable(doc, 'RADIO122');
             clickButtonWithId(doc, 'RADIO122');
 
-            await waitForOptions(doc, 'CDYN_126', 2);
-            await selectDropdown(doc, 'CDYN_126', 1);
+            // RADIO122 postback yapabilir; seçim güncel doküman üzerinde doğrulanır.
+            doc = await ensureDropdownSelection(url, doc, 'CDYN_126', 1);
             await fillField(doc, 'F_129', date);
 
+            doc = findTargetIframe(url) || doc;
             await waitForButtonClickable(doc, 'RADIO147');
             clickButtonWithId(doc, 'RADIO147');
 
+            doc = findTargetIframe(url) || doc;
             await waitForButtonClickable(doc, 'RADIO174');
             clickButtonWithId(doc, 'RADIO174');
 
+            doc = findTargetIframe(url) || doc;
             await waitForDomSettled(doc);
             await fillField(doc, 'F_150', date);
         } catch (error) {
@@ -1034,7 +1104,8 @@
 
     const buttondokumanonayla = async () => {
         try {
-            const doc = findTargetIframe('ggbs.ithalat.ithalatOnay.html');
+            const url = 'ggbs.ithalat.ithalatOnay.html';
+            let doc = findTargetIframe(url);
             if (!doc) throw new Error('Onay iframe\'i bulunamadı veya görünür değil');
 
             const date = requireCurrentDate();
@@ -1043,17 +1114,18 @@
             await waitForButtonClickable(doc, 'RADIO122');
             clickButtonWithId(doc, 'RADIO122');
 
-            await waitForOptions(doc, 'CDYN_126', 2);
-            await selectDropdown(doc, 'CDYN_126', 2);
+            doc = await ensureDropdownSelection(url, doc, 'CDYN_126', 2);
             await fillField(doc, 'F_129', date);
 
+            doc = findTargetIframe(url) || doc;
             await waitForElement(doc, 'B_32');
 
             if (!confirm('ID numarası verilecek; emin misiniz?')) {
                 log('İşlem kullanıcı tarafından iptal edildi.');
                 return;
             }
-            clickButtonWithId(doc, 'B_32');
+            // Onay sırasında iframe yenilenmiş olabilir; tıklamayı güncel dokümanda yap.
+            clickButtonWithId(findTargetIframe(url) || doc, 'B_32');
         } catch (error) {
             log('buttondokumanonayla hatası: ' + (error.message || error));
             notify(`Doküman onaylanamadı: ${error.message || error}`, 'error');
